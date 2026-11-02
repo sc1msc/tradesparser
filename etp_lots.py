@@ -40,7 +40,8 @@ lot_id - номер торгов * 100 + номер лота.
 водяных знаков агрегатора), periods (график для кэша мини-аппа), efrsb_number,
 trade_number, lot_number, applications_count (число поданных заявок).
 
-Площадки (ТоргГрупп, МЭТС, с 19.10.2026 ЦДТ и Lot-online) - классы с host, platform, list_lots(get) и read_lot(get, url);
+Площадки (ТоргГрупп, МЭТС, с 19.10.2026 ЦДТ и Lot-online, с 02.11.2026 площадки на движке Fogsoft - класс
+Fogsoft, регион машины только по тексту лота, property_region) - классы с host, platform, list_lots(get) и read_lot(get, url);
 cars_only - список уже отфильтрован категорией «легковой» самой площадки. Новая
 площадка: класс + запись в COLLECTORS и в PLATFORM_CODES (код не менять, на нём
 держатся номера лотов). get(url) -> текст страницы (на сервере - status_refresh.
@@ -60,7 +61,11 @@ import lot_metrics
 ETP_ID_BASE = 9_000_000_000
 ETP_ID_PLATFORM_STEP = 100_000_000
 # Код площадки в номере лота. Только дописывать: смена кода сменит номера лотов.
-PLATFORM_CODES = {"bankrot.torggroup.org": 1, "m-ets.ru": 2, "torgi.cdtrf.ru": 3, "sales.lot-online.ru": 4}
+PLATFORM_CODES = {"bankrot.torggroup.org": 1, "m-ets.ru": 2, "torgi.cdtrf.ru": 3, "sales.lot-online.ru": 4,
+                  # с 02.11.2026 - площадки на движке Fogsoft (класс Fogsoft)
+                  "bankrupt.centerr.ru": 5, "torgi.arbbitlot.ru": 6, "bankrupt.etpu.ru": 7, "etpugra.ru": 8,
+                  "utpl.ru": 9, "torgibankrot.ru": 10, "bankrupt.tender.one": 11, "www.meta-invest.ru": 12,
+                  "utender.ru": 13}
 
 # Регионы сбора (как SEARCH_PARAMS агрегатора в config.py) - названия как у агрегатора.
 REGIONS = {77: "г. Москва", 50: "Московская область"}
@@ -176,7 +181,7 @@ def aggregator_status(raw):
     t = etp_status._norm(raw)
     if not t or "отклонен" in t or "ожидание подтверждения" in t:
         return None, None
-    if t.startswith("подтвержден") or "объявлен" in t:
+    if t.startswith("подтвержден") or "объявлен" in t or "извещение опубликовано" in t:  # последнее - Fogsoft
         return STATUS_ANNOUNCED, "open"
     if "ожидание начала" in t or "обработка заявок" in t or "идет торг" in t:  # ТоргГрупп: заявки уже не принимают
         return STATUS_PENDING, "pending"
@@ -952,6 +957,367 @@ class LotOnline:
         }
 
 
+# --- регион имущества по тексту лота ---
+# У части площадок (Fogsoft, АУКЦИОН ПРО, ELECTRO-TORGI) поля «регион имущества» нет: ни на странице лота,
+# ни в фильтрах поиска. Регион должника, ИНН и арбитражный суд - не регион машины (решение владельца
+# 19.10.2026: «в Москве живут все подряд»), поэтому берём только то, что организатор написал про место
+# нахождения машины: «Адрес местонахождения: г. Москва, ул. Ухтомская», «Место хранения: Московская
+# область, г. Подольск», «находится по адресу: ...». Не написал - региона нет, лот не берём.
+_LOCATION_RE = re.compile(
+    r"(?:мест[оа]\s*нахождени[ея]|местонахождени[ея]|мест[оа]\s+хранения|адрес\w*\s+(?:места\s+)?(?:нахождения|"
+    r"хранения|местонахождения|стоянки|осмотра)|(?:находится|хранится|расположен\w*|стоит|осмотр\w*(?:\s+\w+){0,3})"
+    r"\s+по\s+адресу)\s*(?:имущества|транспортного\s+средства|автомобиля|ТС|лота)?\s*[:\-–—]?\s*(.{3,140})", re.I | re.S)
+_MO_RE = re.compile(r"московск\w*\s+обл|\bМ\.?\s?О\.?(?=[\s,.]|$)|подмосков", re.I)
+_MSK_RE = re.compile(r"\bмоскв[аеуы]\b|\bг\.?\s*москв|\bмосква\b|\bзеленоград", re.I)
+
+
+def property_region(text):
+    """Регион машины из текста лота: REGIONS[77] / REGIONS[50] / "другой" (место названо, не Москва и не
+    область) / None (место не названо). Первое упоминание места решает: дальше в тексте бывают адреса
+    организатора и управляющего."""
+    for m in _LOCATION_RE.finditer(text or ""):
+        place = m.group(1)
+        if _MO_RE.search(place):
+            return REGIONS[50]
+        if _MSK_RE.search(place):
+            return REGIONS[77]
+        if re.search(r"обл\.|област|край|республик|\bг\.\s*[А-ЯЁ]|город\s+[А-ЯЁ]|\bАО\b|округ", place):
+            return "другой"
+    return None
+
+
+# --- Fogsoft iTender (Центр реализации, АРБбитЛот, Уральская ЭТП, ЮГРА, ОТП, СОПТ-ЮЭТП, Тендер.Один,
+# МЕТА-ИНВЕСТ, uTender) ---
+
+class _FormSession:
+    """Сессия для поиска на ASP.NET WebForms: куки и отправка формы (POST). Общий get модуля (на сервере -
+    status_refresh.fetch) умеет только GET, а выдача Fogsoft - postback формы поиска со скрытым
+    состоянием страницы. Площадки с российским корневым сертификатом - повтор без проверки сертификата
+    (страницы только читаем, как status_refresh.fetch)."""
+
+    user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36"
+    timeout = 60
+
+    def __init__(self):
+        import http.cookiejar
+        import ssl
+        import urllib.request
+        self._ul = urllib.request
+        jar = http.cookiejar.CookieJar()
+        self._open = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar)).open
+        self._open_unverified = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(jar),
+            urllib.request.HTTPSHandler(context=ssl._create_unverified_context())).open
+
+    def request(self, url, form=None):
+        from urllib.parse import urlencode
+        data = urlencode(form).encode() if form is not None else None
+        req = self._ul.Request(url, data=data, headers={"User-Agent": self.user_agent,
+                                                        "Accept-Language": "ru-RU,ru;q=0.9"})
+        try:
+            resp = self._open(req, timeout=self.timeout)
+        except self._ul.URLError as e:
+            if isinstance(e, self._ul.HTTPError) or "CERTIFICATE" not in str(e.reason).upper():
+                raise
+            resp = self._open_unverified(req, timeout=self.timeout)
+        with resp:
+            raw = resp.read()
+        return raw.decode(resp.headers.get_content_charset() or "utf-8", errors="replace")
+
+
+def _form_fields(html):
+    """Поля формы страницы для postback: скрытые и текстовые input, выбранные значения select."""
+    out = {}
+    for tag in re.findall(r"<input[^>]*>", html or ""):
+        name = re.search(r'name="([^"]+)"', tag)
+        kind = re.search(r'type="([^"]+)"', tag)
+        if not name or (kind and kind.group(1).lower() in ("submit", "image", "checkbox", "button", "radio")):
+            continue
+        value = re.search(r'value="([^"]*)"', tag)
+        out[html_lib.unescape(name.group(1))] = html_lib.unescape(value.group(1)) if value else ""
+    for name, body in re.findall(r'<select[^>]*name="([^"]+)"[^>]*>(.*?)</select>', html or "", re.S):
+        chosen = re.search(r'<option[^>]*selected[^>]*>', body)
+        value = re.search(r'value="([^"]*)"', chosen.group(0)) if chosen else None
+        out[html_lib.unescape(name)] = html_lib.unescape(value.group(1)) if value else ""
+    return out
+
+
+class Fogsoft:
+    """Площадки на движке iTender компании Fogsoft (ASP.NET WebForms, проверено 02.11.2026). Список - форма
+    поиска /public/purchases-all/ (postback, 20 строк на страницу, листание - postback по ссылке пейджера,
+    критерии поиска при каждом переходе - заново, иначе часть площадок сбрасывает фильтр). Фильтра по
+    региону имущества нет (есть «Регион должника» - не то, и он часто пуст), категория лота почти всегда
+    «Не определена» - поэтому берём ВСЕ открытые лоты (статусы «Приём заявок», «Приём заявок на интервале
+    не активен», «Извещение опубликовано»; 02.11.2026 у площадок от 20 до 200 лотов по всей России),
+    машины отбираем по названию (is_vehicle), а регион - по месту нахождения из текста лота
+    (property_region): страницу каждой машины читаем один раз за жизнь процесса (_regions) и в этом же
+    обходе отдаём read_lot из памяти (_pages).
+    Страница лота /public/<auctions|public-offers|contests>/lots/view/<номер>/: разделы <legend> «Информация
+    об аукционе №… / о публичном предложении №…» (номер ЕФРСБ, сроки, форма торгов) и «Информация о лоте
+    №N» (название, статус, цены, сведения об имуществе, классификатор ЕФРСБ), у публичного предложения -
+    таблица «Интервалы снижения цены» (srPublicOfferReductionPeriod). Поля - пары tdTitle/tdContent.
+    Организатор - из строки выдачи (контактов на странице лота нет). Фото - в «Документах» (PDF), их
+    достаёт docphotos (Центр реализации), остальным пока нет."""
+
+    cars_only = False
+    statuses = ("7", "14", "5")   # приём заявок, интервал не активен, извещение опубликовано
+    max_pages = 60                # 20 строк на страницу; 02.11.2026 - не больше 10
+    status_suffix = "vPurchaseLot_purchaseStatusID_Статус"
+    lot_re = re.compile(r"/public/(?:auctions|public-offers|contests)/lots/view/(\d+)")
+
+    def __init__(self, host, platform, base, hosts=()):
+        self.host = host                       # как в PLATFORM_CODES (код площадки в номере лота)
+        self.hosts = {host, *hosts}            # тот же сайт под другим именем (www., http)
+        self.platform = platform
+        self.base = base.rstrip("/")           # http - у площадок с российским шифрованием (ГОСТ TLS)
+        self._regions = {}                     # ключ лота -> регион по тексту (или None) - читали
+        self._pages = {}                       # адрес -> страница лота, прочитанная в этом обходе
+        self._organizers = {}                  # адрес -> организатор из строки выдачи
+
+    def lot_id_from_url(self, url):
+        m = self.lot_re.search(url or "")
+        return lot_id_for(self.host, m.group(1)) if m else None
+
+    def lot_url(self, path):
+        return self.base + path
+
+    # --- выдача ---
+
+    @staticmethod
+    def _rows(html):
+        """Строки выдачи -> [(путь к лоту, текст ссылки, ячейки)]."""
+        out = []
+        for tr in re.findall(r'<tr[^>]*class="[^"]*\bgrid(?:Alt)?Row\b[^"]*"[^>]*>(.*?)</tr>', html or "", re.S):
+            link = re.search(r'href="(?:https?://[^/"]+)?(/public/(?:auctions|public-offers|contests)/lots/view/\d+/?)"[^>]*>(.*?)</a>',
+                             tr, re.S)
+            if not link:
+                continue
+            cells = [text_of(c) for c in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)]
+            out.append((link.group(1), text_of(link.group(2)), cells))
+        return out
+
+    @staticmethod
+    def _pager(html):
+        """Ссылки пейджера выдачи -> {подпись: цель postback} (подписи - номера страниц, «...», «>>»)."""
+        out = {}
+        for target, label in re.findall(r"__doPostBack\(&#39;([^&]+?)&#39;,&#39;&#39;\)\">([^<]{1,6})</a>", html or ""):
+            label = html_lib.unescape(label).strip()
+            if label.isdigit() or label in ("...", ">>", "»"):
+                out[label] = target  # у страницы два пейджера (сверху и снизу) - цели одинаковы по смыслу
+        return out
+
+    def _search(self, session, status, sleep=None):
+        """Все строки выдачи по статусу -> {путь: (текст ссылки, ячейки)}."""
+        url = self.base + "/public/purchases-all/"
+        page_html = session.request(url)
+        form = _form_fields(page_html)
+        status_field = next((k for k in form if k.endswith(self.status_suffix)), None)
+        button = next((html_lib.unescape(n) for n in re.findall(r'name="([^"]*(?:btnSearch|SearchButton))"', page_html)), None)
+        if not status_field or not button:
+            raise ValueError(f"{self.host}: на странице поиска нет поля статуса или кнопки поиска")
+        form[status_field] = status
+        form[button] = "Поиск"
+        page_html = session.request(url, form)
+        found, page = {}, 1
+        while True:
+            rows = self._rows(page_html)
+            new = [r for r in rows if r[0] not in found]
+            for path, title, cells in rows:
+                found.setdefault(path, (title, cells))
+            if sleep:
+                sleep()
+            pager = self._pager(page_html)
+            target = pager.get(str(page + 1)) or pager.get(">>") or pager.get("»") or (
+                pager.get("...") if str(page + 1) not in pager and page % 10 == 0 else None)
+            if not rows or not new or not target or page >= self.max_pages:
+                break
+            form = _form_fields(page_html)
+            form[status_field] = status
+            form["__EVENTTARGET"], form["__EVENTARGUMENT"] = target, ""
+            page_html = session.request(url, form)
+            page += 1
+        return found
+
+    def list_lots(self, get, regions=REGIONS, sleep=None):
+        """-> [stub] машин Москвы и области: url, key, lot_number, trade_number, title, price_start,
+        applications_end, list_status, region. Регион - по тексту страницы лота (property_region)."""
+        session = _FormSession()
+        rows = {}
+        for status in self.statuses:
+            rows.update(self._search(session, status, sleep))
+        today = datetime.datetime.now().strftime(DATE_FORMAT)
+        wanted = {REGIONS[r] for r in regions if r in REGIONS}
+        self._pages = {}
+        out = []
+        for path, (title, cells) in rows.items():
+            if not is_vehicle(title):
+                continue
+            url = self.lot_url(path)
+            key = listing_key(url)
+            ends = [d for d in (ru_datetime(c) for c in cells) if d]
+            end = max(ends) if ends else None
+            if end and end < today:
+                continue  # «Извещение опубликовано» у давно прошедших торгов (uTender: лоты 2012 года)
+            if key not in self._regions:
+                html = get(url)
+                if sleep:
+                    sleep()
+                self._pages[url] = html
+                lot = self.parse_page(url, html)
+                self._regions[key] = property_region(lot.get("place_text"))
+            region = self._regions[key]
+            if region not in wanted:
+                continue
+            trade = re.match(r"\d+", cells[0]) if cells else None
+            # организатор - только в строке выдачи (на странице лота его нет); read_lot добавит его к лоту
+            self._organizers[url] = cells[5] if len(cells) > 5 and not ru_datetime(cells[5]) else None
+            out.append({"url": url, "key": key, "lot_number": self.lot_re.search(path).group(1),
+                        "trade_number": trade.group(0) if trade else None, "title": title,
+                        "price_start": next((money(c) for c in cells if re.fullmatch(r"[\d\s\xa0]+,\d\d", c)), None),
+                        "applications_end": end, "list_status": "", "region": region})
+        return out
+
+    # --- страница лота ---
+
+    @staticmethod
+    def sections(html):
+        """{(раздел <legend>, подпись): значение} по парам tdTitle/tdContent."""
+        out = {}
+        parts = re.split(r"<legend[^>]*>(.*?)</legend>", html or "", flags=re.S)
+        for i in range(1, len(parts) - 1, 2):
+            section = text_of(parts[i])
+            for label, value in re.findall(r'<td class="tdTitle"[^>]*>(.*?)</td>\s*<td class="tdContent"[^>]*>(.*?)</td>\s*(?=<td class="tdTitle"|</tr>)',
+                                           parts[i + 1], re.S):
+                out.setdefault((section, text_of(label).rstrip(":").strip()), text_of(value))
+        return out
+
+    @staticmethod
+    def field(sections, label, section=None):
+        label = label.lower()
+        for (sec, lab), value in sections.items():
+            if lab.lower().startswith(label) and (section is None or sec.lower().startswith(section.lower())):
+                return value
+        return None
+
+    @staticmethod
+    def parse_periods(html):
+        m = re.search(r"srPublicOfferReductionPeriod.*?</table>", html or "", re.S)
+        periods = []
+        for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", m.group(0) if m else "", re.S):
+            cells = [text_of(c) for c in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)]
+            if len(cells) < 7:
+                continue
+            begin, bid_end, end, price = ru_datetime(cells[0]), ru_datetime(cells[2]), ru_datetime(cells[3]), money(cells[6])
+            if bid_end and price:
+                periods.append({"begin": begin, "end": end or bid_end, "bid_end": bid_end, "price": price})
+        periods.sort(key=lambda p: p["bid_end"])
+        return periods
+
+    def parse_page(self, url, html, now=None):
+        s = self.sections(html)
+        f = lambda label, section=None: self.field(s, label, section)  # noqa: E731
+        head = next(((sec, m) for sec, _ in s
+                     for m in [re.match(r"Информация об?\s+(аукционе|публичном предложении|конкурсе)\s*№\s*(\d+)", sec)] if m),
+                    (None, None))[1]
+        kind = head.group(1) if head else ""
+        lot_sec = "Информация о лоте"
+        title = f("Наименование", lot_sec) or ""
+        description = f("Сведения об имуществе", lot_sec) or ""
+        raw_status = f("Статус", lot_sec) or ""
+        status, state = aggregator_status(raw_status)
+        # форма подачи предложений есть не у всех площадок (у публичного предложения Центра реализации - только
+        # «Форма торга по составу участников»): нет поля - открытая, как почти у всех торгов по банкротству
+        open_form = not (f("Форма представления предложений") or f("Форма торга по составу") or "").lower().startswith("закр")
+        if kind == "публичном предложении":
+            trade_kind = ("Открытые" if open_form else "Закрытые") + " торги посредством публичного предложения"
+        elif kind == "конкурсе":
+            trade_kind = "Открытый конкурс"
+        else:
+            trade_kind = "Открытый аукцион с " + ("открытой" if open_form else "закрытой") \
+                + " формой представления предложений о цене"
+        periods = self.parse_periods(html)
+        packed = bidding_schedule.pack_periods(periods)
+        price_start = money(f("Начальная цена", lot_sec))
+        now_text = (now or datetime.datetime.now()).strftime(DATE_FORMAT)
+        current = next((p["price"] for p in periods if p["bid_end"] > now_text), None) if periods else None
+        applications_end = ru_datetime(f("Дата окончания представления заявок") or f("Дата окончания последнего интервала", lot_sec))
+        return {
+            "title": title, "description": description, "raw_status": raw_status, "status": status, "state": state,
+            "kind": kind, "trade_number": head.group(2) if head else None, "trade_kind": trade_kind,
+            "periods": periods, "packed": packed, "price_start": price_start,
+            "price_current": current or money(f("Текущая цена", lot_sec)) or price_start,
+            "applications_start": ru_datetime(f("Дата начала представления заявок") or f("Дата начала первого интервала", lot_sec)),
+            "applications_end": applications_end,
+            "bidding_start": ru_datetime(f("Дата проведения")) if kind == "аукционе" else None,
+            "efrsb_number": f("Номер сообщения в ЕФРСБ"),
+            "lot_number_in_trade": f("Номер", lot_sec),
+            "trade_name": f("Наименование", "Информация об") or f("Наименование", "Информация о публичном"),
+            "classifier": f("Классификатор ЕФРСБ", lot_sec),
+            # где машина: организатор пишет это и в описании лота, и в общих полях торгов (Уральская ЭТП:
+            # «Порядок ознакомления с имуществом: Адрес местонахождения (стоянка банка): Москва, ...»)
+            "place_text": " ".join(x for x in (title, description, f("Дополнительные сведения"),
+                                               f("Порядок ознакомления с имуществом")) if x),
+        }
+
+    def read_lot(self, get, url, with_trade=True, now=None):
+        """Страница лота -> поля строки листа и данные для мини-аппа. Нет названия или статуса - parse_error."""
+        html = self._pages.pop(url, None) or get(url)
+        p = self.parse_page(url, html, now)
+        title, description = p["title"], p["description"]
+        if description and not is_vehicle(title):
+            title = description[:250]
+        if not title or not p["status"]:
+            return {"url": url, "lot_id": None, "title": title,
+                    "parse_error": f"на странице лота нет названия или статуса ({p['raw_status'] or 'пусто'})"}
+        text = f"{title} {description}"
+        region = property_region(p["place_text"])
+        m = self.lot_re.search(url)
+        return {
+            "url": url,
+            "lot_id": self.lot_id_from_url(url),
+            "title": title,
+            "status": p["status"],
+            "etp_state": p["state"],
+            "etp_status": p["raw_status"],
+            "vin": lot_metrics.find_vin(text),
+            "vins_all": lot_metrics.lot_vins(text.upper()),
+            "plate": lot_metrics.find_plate(text),
+            "mileage_km": _mileage(description) or _mileage(title),
+            "photo_url": None,
+            "photos": [],
+            "region": region if region in REGIONS.values() else None,
+            "price_start": p["price_start"],
+            "price_current": p["price_current"],
+            "currency": "RUB",
+            "trade_kind": p["trade_kind"],
+            "trade_section": "Банкротство",
+            "platform": self.platform,
+            "etp_url": url,
+            "applications_start": p["applications_start"],
+            "applications_end": bidding_schedule.final_deadline(p["applications_end"], p["packed"]) or p["applications_end"],
+            "bidding_periods": p["packed"],
+            "periods": p["periods"],
+            "bidding_start": p["bidding_start"],
+            "description": description or title,
+            "efrsb_number": p["efrsb_number"] if (p["efrsb_number"] or "").isdigit() else None,
+            "trade_number": p["trade_number"],
+            "lot_number": m.group(1) if m else None,
+            "applications_count": None,
+            "organizer_name": self._organizers.get(url),
+            "debtor_name": _debtor_from_trade_name(p["trade_name"]),
+        }
+
+
+_DEBTOR_RE = re.compile(r"(?:имуществ\w*|должник\w*)\s*(?:,\s*)?(?:принадлежащ\w*\s+|[Гг]р(?:ажданин\w*)?\.?\s+)*"
+                        r"((?:ООО|АО|ПАО|ЗАО|ИП)\s*[«\"][^»\"]+[»\"]|[А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+(?:вич\w*|вн\w+|ич\w*|ын\w*|кызы|оглы)?|[А-ЯЁ][а-яё]+\s+[А-ЯЁ]\.\s?[А-ЯЁ]\.)")
+
+
+def _debtor_from_trade_name(name):
+    """Должник из названия торгов («...по продаже имущества Мордачёва Василия Владимировича (ИНН ...)»)."""
+    m = _DEBTOR_RE.search(name or "")
+    return m.group(1).strip() if m else None
+
+
 _MILEAGE_RE = re.compile(r"пробег[а-я]*[:\s-]*([\d\s]{3,10})\s*км", re.I)
 
 
@@ -961,7 +1327,24 @@ def _mileage(text):
     return int(digits) if digits else None
 
 
-COLLECTORS = [TorgGroup(), Mets(), Cdt(), LotOnline()]
+# Площадки Fogsoft (02.11.2026): в ленте с них ~50 лотов, все пока - через агрегатор. Адрес - как в ссылках
+# агрегатора (по нему узнаются повторы); http - где https на российском шифровании (ГОСТ TLS), которого
+# OpenSSL сервера не понимает (ОТП, Тендер.Один, МЕТА-ИНВЕСТ, uTender).
+FOGSOFT = [
+    Fogsoft("bankrupt.centerr.ru", "Центр реализации", "https://bankrupt.centerr.ru"),
+    Fogsoft("torgi.arbbitlot.ru", "АРБбитЛот", "https://torgi.arbbitlot.ru"),
+    Fogsoft("bankrupt.etpu.ru", "Уральская электронная торговая площадка", "https://bankrupt.etpu.ru"),
+    Fogsoft("etpugra.ru", "ЭТП «ЮГРА»", "https://etpugra.ru"),
+    Fogsoft("utpl.ru", "Объединенная Торговая Площадка", "http://utpl.ru", hosts=("www.utpl.ru",)),
+    Fogsoft("torgibankrot.ru", "ООО «Специализированная организация по проведению торгов – Южная Электронная Торговая Площадка»",
+            "https://torgibankrot.ru"),
+    # Тендер.Один (bankrupt.tender.one, код 11) - нет: http отправляет на https, а https с ВМ не открывается
+    # (02.11.2026, обрыв на рукопожатии TLS); лоты с него - через агрегатор.
+    Fogsoft("www.meta-invest.ru", "МЕТА-ИНВЕСТ", "http://www.meta-invest.ru", hosts=("meta-invest.ru",)),
+    Fogsoft("utender.ru", "uTender", "http://utender.ru", hosts=("www.utender.ru",)),
+]
+
+COLLECTORS = [TorgGroup(), Mets(), Cdt(), LotOnline(), *FOGSOFT]
 
 
 # --- фото со страницы лота на площадке ---
@@ -1090,7 +1473,7 @@ def photo_kind(url):
 
 def collector_for(url):
     host = etp_status.host(url)
-    return next((c for c in COLLECTORS if c.host == host), None)
+    return next((c for c in COLLECTORS if host in getattr(c, "hosts", {c.host})), None)
 
 
 def lot_id_from_url(url):
