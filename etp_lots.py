@@ -65,7 +65,9 @@ PLATFORM_CODES = {"bankrot.torggroup.org": 1, "m-ets.ru": 2, "torgi.cdtrf.ru": 3
                   # с 02.11.2026 - площадки на движке Fogsoft (класс Fogsoft)
                   "bankrupt.centerr.ru": 5, "torgi.arbbitlot.ru": 6, "bankrupt.etpu.ru": 7, "etpugra.ru": 8,
                   "utpl.ru": 9, "torgibankrot.ru": 10, "bankrupt.tender.one": 11, "www.meta-invest.ru": 12,
-                  "utender.ru": 13}
+                  "utender.ru": 13,
+                  # с 02.11.2026 - витрина Альфалота (класс Alfalot)
+                  "ecosystem.alfalot.ru": 14}
 
 # Регионы сбора (как SEARCH_PARAMS агрегатора в config.py) - названия как у агрегатора.
 REGIONS = {77: "г. Москва", 50: "Московская область"}
@@ -115,7 +117,8 @@ def listing_key(url):
 # лёгкие фургоны; грузовиков, спецтехники и недвижимости в листе нет) ---
 _VEHICLE_WORDS = re.compile(r"автомоб|легков|транспортн\w*\s+средств|\bтс\b|фургон|кроссовер|внедорожник", re.I)
 _NOT_VEHICLE = re.compile(
-    r"трактор|экскаватор|погрузчик|самосвал|автобус|мотоцикл|мопед|скутер|полуприцеп|тягач|катер|лодк|яхт|"
+    r"трактор|экскаватор|погрузчик|самосвал|автобус|мотоцикл|мототранспорт|мопед|скутер|полуприцеп|тягач|катер|"
+    r"лодк|яхт|грузов\w*\s+бортов|\bК?АМАЗ\b|\bМАЗ\b|"
     r"квадроцикл|снегоход|комбайн|бульдозер|автокран|спецтехник|квартир|комнат[аы]\b|помещени|земельн|"
     r"жилой\s+дом|здани|сооружени|нежил|гараж|машино-?мест", re.I)
 
@@ -957,12 +960,13 @@ class LotOnline:
         }
 
 
-# --- регион имущества по тексту лота ---
+# --- регион лота: место машины по тексту, иначе регион должника ---
 # У части площадок (Fogsoft, АУКЦИОН ПРО, ELECTRO-TORGI) поля «регион имущества» нет: ни на странице лота,
-# ни в фильтрах поиска. Регион должника, ИНН и арбитражный суд - не регион машины (решение владельца
-# 19.10.2026: «в Москве живут все подряд»), поэтому берём только то, что организатор написал про место
-# нахождения машины: «Адрес местонахождения: г. Москва, ул. Ухтомская», «Место хранения: Московская
-# область, г. Подольск», «находится по адресу: ...». Не написал - региона нет, лот не берём.
+# ни в фильтрах поиска. Сначала - что организатор написал про место нахождения машины: «Адрес
+# местонахождения: г. Москва, ул. Ухтомская», «Место хранения: Московская область, г. Подольск»,
+# «находится по адресу: ...». Не написал (так у большинства лотов) или машина в другом регионе - берём
+# регион должника (решение владельца 02.11.2026; так же считают агрегатор и ScanLot): поле «Регион
+# должника», иначе ИНН должника, иначе арбитражный суд и номер дела (debtor_region).
 _LOCATION_RE = re.compile(
     r"(?:мест[оа]\s*нахождени[ея]|местонахождени[ея]|мест[оа]\s+хранения|адрес\w*\s+(?:места\s+)?(?:нахождения|"
     r"хранения|местонахождения|стоянки|осмотра)|(?:находится|хранится|расположен\w*|стоит|осмотр\w*(?:\s+\w+){0,3})"
@@ -983,6 +987,33 @@ def property_region(text):
             return REGIONS[77]
         if re.search(r"обл\.|област|край|республик|\bг\.\s*[А-ЯЁ]|город\s+[А-ЯЁ]|\bАО\b|округ", place):
             return "другой"
+    return None
+
+
+def debtor_region(region_text=None, inn=None, court=None, case_number=None):
+    """Регион должника: REGIONS[77] / REGIONS[50] / "другой" / None (данных нет). «Регион должника»
+    площадки («Москва [7700000000000]», «Московская область [5000000000000]») решает, если заполнен;
+    иначе ИНН (первые две цифры - регион налоговой: 77 и 97 - Москва, 50 - область); иначе суд
+    («Арбитражный суд города Москвы», дело А40-… / «… Московской области», дело А41-…)."""
+    if region_text:
+        code = re.search(r"\[(\d\d)\d{9,11}\]", region_text)
+        if code:
+            return {"77": REGIONS[77], "97": REGIONS[77], "50": REGIONS[50]}.get(code.group(1), "другой")
+        if _MO_RE.search(region_text):
+            return REGIONS[50]
+        if _MSK_RE.search(region_text):
+            return REGIONS[77]
+        return "другой"
+    digits = re.sub(r"\D", "", inn or "")
+    if len(digits) in (10, 12):
+        return {"77": REGIONS[77], "97": REGIONS[77], "50": REGIONS[50]}.get(digits[:2], "другой")
+    case = re.match(r"\s*А(\d\d)-", (case_number or "").replace("A", "А"))
+    if case:
+        return {"40": REGIONS[77], "41": REGIONS[50]}.get(case.group(1), "другой")
+    if court:
+        if _MO_RE.search(court):
+            return REGIONS[50]
+        return REGIONS[77] if re.search(r"москв", court, re.I) else "другой"
     return None
 
 
@@ -1046,12 +1077,14 @@ class Fogsoft:
     """Площадки на движке iTender компании Fogsoft (ASP.NET WebForms, проверено 02.11.2026). Список - форма
     поиска /public/purchases-all/ (postback, 20 строк на страницу, листание - postback по ссылке пейджера,
     критерии поиска при каждом переходе - заново, иначе часть площадок сбрасывает фильтр). Фильтра по
-    региону имущества нет (есть «Регион должника» - не то, и он часто пуст), категория лота почти всегда
-    «Не определена» - поэтому берём ВСЕ открытые лоты (статусы «Приём заявок», «Приём заявок на интервале
-    не активен», «Извещение опубликовано»; 02.11.2026 у площадок от 20 до 200 лотов по всей России),
-    машины отбираем по названию (is_vehicle), а регион - по месту нахождения из текста лота
-    (property_region): страницу каждой машины читаем один раз за жизнь процесса (_regions) и в этом же
-    обходе отдаём read_lot из памяти (_pages).
+    региону нет (фильтр «Регион должника» пропускает должников, у которых поле не заполнено), категория
+    лота почти всегда «Не определена» - поэтому берём ВСЕ открытые лоты (статусы «Приём заявок», «Приём
+    заявок на интервале не активен», «Извещение опубликовано»; 02.11.2026 у площадок от 20 до 200 лотов
+    по всей России), машины отбираем по названию (is_vehicle), а регион - по месту нахождения из текста
+    лота (property_region), иначе по должнику со страницы торгов (блок «Информация о должнике»: регион,
+    ИНН, суд, номер дела -> debtor_region; одна страница на торги, без куки сессии площадка отвечает 403).
+    Регион каждой машины считаем один раз за жизнь процесса (_regions), страницу лота в этом же обходе
+    отдаём read_lot из памяти (_pages).
     Страница лота /public/<auctions|public-offers|contests>/lots/view/<номер>/: разделы <legend> «Информация
     об аукционе №… / о публичном предложении №…» (номер ЕФРСБ, сроки, форма торгов) и «Информация о лоте
     №N» (название, статус, цены, сведения об имуществе, классификатор ЕФРСБ), у публичного предложения -
@@ -1070,7 +1103,8 @@ class Fogsoft:
         self.hosts = {host, *hosts}            # тот же сайт под другим именем (www., http)
         self.platform = platform
         self.base = base.rstrip("/")           # http - у площадок с российским шифрованием (ГОСТ TLS)
-        self._regions = {}                     # ключ лота -> регион по тексту (или None) - читали
+        self._regions = {}                     # ключ лота -> регион (по тексту или должнику; None) - читали
+        self._debtors = {}                     # путь торгов -> регион должника
         self._pages = {}                       # адрес -> страница лота, прочитанная в этом обходе
         self._organizers = {}                  # адрес -> организатор из строки выдачи
 
@@ -1085,7 +1119,7 @@ class Fogsoft:
 
     @staticmethod
     def _rows(html):
-        """Строки выдачи -> [(путь к лоту, текст ссылки, ячейки)]."""
+        """Строки выдачи -> [(путь к лоту, текст ссылки, ячейки, путь к торгам или None)]."""
         out = []
         for tr in re.findall(r'<tr[^>]*class="[^"]*\bgrid(?:Alt)?Row\b[^"]*"[^>]*>(.*?)</tr>', html or "", re.S):
             link = re.search(r'href="(?:https?://[^/"]+)?(/public/(?:auctions|public-offers|contests)/lots/view/\d+/?)"[^>]*>(.*?)</a>',
@@ -1093,7 +1127,8 @@ class Fogsoft:
             if not link:
                 continue
             cells = [text_of(c) for c in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)]
-            out.append((link.group(1), text_of(link.group(2)), cells))
+            trade = re.search(r"href='(/public/(?:auctions|public-offers|contests)/view/\d+/?)'", tr)
+            out.append((link.group(1), text_of(link.group(2)), cells, trade.group(1) if trade else None))
         return out
 
     @staticmethod
@@ -1107,7 +1142,7 @@ class Fogsoft:
         return out
 
     def _search(self, session, status, sleep=None):
-        """Все строки выдачи по статусу -> {путь: (текст ссылки, ячейки)}."""
+        """Все строки выдачи по статусу -> {путь: (текст ссылки, ячейки, путь к торгам)}."""
         url = self.base + "/public/purchases-all/"
         page_html = session.request(url)
         form = _form_fields(page_html)
@@ -1122,8 +1157,8 @@ class Fogsoft:
         while True:
             rows = self._rows(page_html)
             new = [r for r in rows if r[0] not in found]
-            for path, title, cells in rows:
-                found.setdefault(path, (title, cells))
+            for path, title, cells, trade in rows:
+                found.setdefault(path, (title, cells, trade))
             if sleep:
                 sleep()
             pager = self._pager(page_html)
@@ -1140,7 +1175,8 @@ class Fogsoft:
 
     def list_lots(self, get, regions=REGIONS, sleep=None):
         """-> [stub] машин Москвы и области: url, key, lot_number, trade_number, title, price_start,
-        applications_end, list_status, region. Регион - по тексту страницы лота (property_region)."""
+        applications_end, list_status, region. Регион - по тексту страницы лота (property_region), иначе
+        по должнику (debtor_region со страницы торгов)."""
         session = _FormSession()
         rows = {}
         for status in self.statuses:
@@ -1149,7 +1185,7 @@ class Fogsoft:
         wanted = {REGIONS[r] for r in regions if r in REGIONS}
         self._pages = {}
         out = []
-        for path, (title, cells) in rows.items():
+        for path, (title, cells, trade_path) in rows.items():
             if not is_vehicle(title):
                 continue
             url = self.lot_url(path)
@@ -1164,7 +1200,10 @@ class Fogsoft:
                     sleep()
                 self._pages[url] = html
                 lot = self.parse_page(url, html)
-                self._regions[key] = property_region(lot.get("place_text"))
+                region = property_region(lot.get("place_text"))
+                if region not in wanted and trade_path:
+                    region = self._debtor_region(session, trade_path, sleep) or region
+                self._regions[key] = region
             region = self._regions[key]
             if region not in wanted:
                 continue
@@ -1176,6 +1215,23 @@ class Fogsoft:
                         "price_start": next((money(c) for c in cells if re.fullmatch(r"[\d\s\xa0]+,\d\d", c)), None),
                         "applications_end": end, "list_status": "", "region": region})
         return out
+
+    def _debtor_region(self, session, trade_path, sleep=None):
+        """Регион должника со страницы торгов (одна на все лоты торгов). Не прочиталась - None, в следующем
+        обходе попробуем снова."""
+        if trade_path not in self._debtors:
+            try:
+                html = session.request(self.base + trade_path)
+            except Exception as e:  # noqa: BLE001 - без должника лот просто не берём
+                print(f"  {self.host}: страница торгов {trade_path} не прочиталась: {e}")
+                return None
+            if sleep:
+                sleep()
+            s = self.sections(html)
+            f = lambda label: self.field(s, label, "Информация о должнике")  # noqa: E731
+            self._debtors[trade_path] = debtor_region(f("Регион должника"), f("ИНН"),
+                                                      f("Наименование арбитражного суда"), f("Номер дела"))
+        return self._debtors[trade_path]
 
     # --- страница лота ---
 
@@ -1344,7 +1400,208 @@ FOGSOFT = [
     Fogsoft("utender.ru", "uTender", "http://utender.ru", hosts=("www.utender.ru",)),
 ]
 
-COLLECTORS = [TorgGroup(), Mets(), Cdt(), LotOnline(), *FOGSOFT]
+_MSK_TZ = datetime.timezone(datetime.timedelta(hours=3))
+
+
+def _iso_msk(value):
+    """«2026-11-25T08:00:00.000000Z» / «2026-11-24T14:00:00+03:00» -> «2026-11-25 11:00:00» (время МСК, как в листе)."""
+    try:
+        d = datetime.datetime.fromisoformat((value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if d.tzinfo:
+        d = d.astimezone(_MSK_TZ).replace(tzinfo=None)
+    return d.strftime(DATE_FORMAT)
+
+
+# --- Альфалот (alfalot.ru) ---
+
+class Alfalot:
+    """Витрина Альфалота (alfalot.ru/showcase, проверено 02.11.2026) - открытый JSON API, тот же, что у браузера:
+    список - /api/showcase/lots/recommended/paginated (категория 4 «Транспорт», 60 лотов на страницу, вся
+    Россия: 1623 лота, из них открыто ~925), карточка - /api/showcase/lots/card?id=<номер> (описание, цены,
+    график снижения цены, фото, должник, суд и номер дела, организатор, номер ЕФРСБ). Сама площадка торгов -
+    bankrupt.alfalot.ru на движке Fogsoft, но её поиск нам не нужен: всё есть в API витрины.
+    Фильтр витрины по региону бесполезен: место машины в списке у 1576 лотов из 1623 пустое, а по региону
+    02.11.2026 находилось 5 машин Москвы против 103 у ScanLot. Поэтому регион - по карточке каждой открытой
+    машины: место из текста лота, иначе регион лота на витрине, иначе должник (ИНН, суд, номер дела -
+    debtor_region). Карточку каждого лота читаем один раз за жизнь процесса (_regions), в этом же обходе
+    отдаём read_lot из памяти (_cards).
+    Адрес лота - ecosystem.alfalot.ru/showcase/lot/<номер>: такой даёт и агрегатор (повторы узнаются по адресу,
+    остальные - по VIN), с него витрина ведёт на площадку. Фото витрины - без водяных знаков, но 400x400."""
+
+    host = "ecosystem.alfalot.ru"
+    hosts = {"ecosystem.alfalot.ru", "alfalot.ru", "www.alfalot.ru"}
+    platform = "Альфалот"
+    api = "https://alfalot.ru/api/showcase/lots"
+    cars_only = False    # «Транспорт» - вместе с грузовиками и спецтехникой; машины отбирает is_vehicle
+    page_size = 60       # больше витрина не отдаёт
+    max_pages = 60       # 02.11.2026 - 28 страниц
+    open_statuses = ("прием заявок", "извещение опубликовано")  # и «Прием заявок на интервале не активен»
+    lot_re = re.compile(r"alfalot\.ru/showcase/lot/(\d+)")
+
+    def __init__(self):
+        self._regions = {}  # ключ лота -> регион (или None) - карточку читали
+        self._cards = {}    # номер лота -> карточка, прочитанная в этом обходе
+
+    def lot_id_from_url(self, url):
+        m = self.lot_re.search(url or "")
+        return lot_id_for(self.host, m.group(1)) if m else None
+
+    @staticmethod
+    def lot_url(number):
+        return f"https://ecosystem.alfalot.ru/showcase/lot/{number}"
+
+    def card(self, get, number):
+        data = json.loads(get(f"{self.api}/card?id={number}") or "{}")
+        if not data.get("success") or not data.get("data"):
+            raise ValueError(f"Альфалот: карточки лота {number} нет ({str(data)[:80]})")
+        return data["data"]
+
+    @staticmethod
+    def card_region(card):
+        """Регион по карточке: место машины в тексте, иначе регион лота на витрине, иначе должник."""
+        text = " ".join(x for x in (card.get("title"), card.get("description"), card.get("address")) if x)
+        found = [property_region(text), _region((card.get("region") or {}).get("code"))]
+        bargain = card.get("bargain") or {}
+        case = bargain.get("case") or {}
+        found.append(debtor_region(None, (card.get("debtor") or {}).get("inn"),
+                                   (case.get("court") or {}).get("arbitrage_tribunal"), case.get("case_number")))
+        return next((r for r in found if r in REGIONS.values()), next((r for r in found if r), None))
+
+    def list_lots(self, get, regions=REGIONS, sleep=None):
+        """-> [stub] машин Москвы и области: url, key, lot_number, trade_number, title, price_start,
+        applications_end, list_status, region."""
+        items = {}
+        for page in range(1, self.max_pages + 1):
+            data = json.loads(get(f"{self.api}/recommended/paginated?page={page}&per_page={self.page_size}"
+                                  f"&categories=4") or "{}")
+            lots = data.get("lots") or []
+            for it in lots:
+                items.setdefault(it.get("id"), it)
+            if sleep:
+                sleep()
+            if len(lots) < self.page_size or page * self.page_size >= (data.get("total") or 0):
+                break
+        if not items:
+            raise ValueError("Альфалот: список транспорта пуст")
+        today = datetime.datetime.now().strftime(DATE_FORMAT)
+        wanted = {REGIONS[r] for r in regions if r in REGIONS}
+        self._cards = {}
+        out = []
+        for number, it in items.items():
+            status = etp_status._norm(it.get("status"))
+            if not number or not status.startswith(self.open_statuses):
+                continue  # «Заявка допущена» - торги 2024 года, «Определение участников» - заявки уже не принимают
+            vin = next((e.get("key") for e in it.get("extension") or [] if e.get("type") == "gibdd"), None)
+            if not is_vehicle(f"{it.get('title') or ''} {vin or ''}"):
+                continue
+            end = _iso_msk(it.get("bid_end_date"))
+            if end and end < today:
+                continue
+            url = self.lot_url(number)
+            key = listing_key(url)
+            if key not in self._regions:
+                try:
+                    card = self.card(get, number)
+                except Exception as e:  # noqa: BLE001 - не прочиталась - попробуем в следующем обходе
+                    print(f"  Альфалот: карточка {number} не прочиталась: {e}")
+                    continue
+                if sleep:
+                    sleep()
+                self._cards[str(number)] = card
+                self._regions[key] = self.card_region(card)
+            region = self._regions[key]
+            if region not in wanted:
+                continue
+            out.append({"url": url, "key": key, "lot_number": str(number),
+                        "trade_number": str(it.get("auction_number") or "") or None, "title": it.get("title") or "",
+                        "price_start": it.get("price"), "applications_end": end,
+                        "list_status": it.get("status") or "", "region": region})
+        return out
+
+    def read_lot(self, get, url, with_trade=True, now=None):
+        """Карточка лота (API витрины) -> поля строки листа и данные для мини-аппа."""
+        m = self.lot_re.search(url or "")
+        if not m:
+            return {"url": url, "lot_id": None, "title": None, "parse_error": "в адресе нет номера лота"}
+        d = self._cards.pop(m.group(1), None) or self.card(get, m.group(1))
+        raw_status = d.get("status") or ""
+        status, state = aggregator_status(raw_status)
+        title = " ".join((d.get("title") or "").split())
+        description = " ".join((d.get("description") or "").split())
+        if not title or not status:
+            return {"url": url, "lot_id": None, "title": title,
+                    "parse_error": f"в карточке нет названия или статуса ({raw_status or 'пусто'})"}
+        bargain = d.get("bargain") or {}
+        kind = ((bargain.get("type") or {}).get("name") or "").lower()
+        periods = []
+        for p in d.get("intervals") or []:
+            bid_end = _iso_msk(p.get("end_receipt_requests_date") or p.get("end_date"))
+            price = money(str(p.get("price") or ""))
+            if bid_end and price:
+                periods.append({"begin": _iso_msk(p.get("start_receipt_requests_date") or p.get("start_date")),
+                                "end": _iso_msk(p.get("end_date")) or bid_end, "bid_end": bid_end, "price": price})
+        periods.sort(key=lambda p: p["bid_end"])
+        packed = bidding_schedule.pack_periods(periods)
+        price_start = money(str(d.get("start_price") or ""))
+        now_text = (now or datetime.datetime.now()).strftime(DATE_FORMAT)
+        current = next((p["price"] for p in periods if p["bid_end"] > now_text), None)
+        if "публичн" in kind:
+            trade_kind = "Открытые торги посредством публичного предложения"
+        elif "конкурс" in kind:
+            trade_kind = "Открытый конкурс"
+        else:
+            trade_kind = "Открытый аукцион с " + ("закрытой" if "закрыт" in kind else "открытой") \
+                + " формой представления предложений о цене"
+        applications_end = _iso_msk(d.get("bid_end_date"))
+        gibdd = next((e for e in d.get("extensions") or [] if e.get("type") == "gibdd"), {})
+        text = f"{title} {description}"
+        photos = [{"full": u, "thumb": u} for u in d.get("photos") or [] if u]
+        region = self._regions.get(listing_key(url)) or self.card_region(d)
+        organiser, manager, debtor = d.get("organiser") or {}, d.get("arbitrage_manager") or {}, d.get("debtor") or {}
+        return {
+            "url": url,
+            "lot_id": self.lot_id_from_url(url),
+            "title": title[:300],
+            "status": status,
+            "etp_state": state,
+            "etp_status": raw_status,
+            "vin": lot_metrics.find_vin(text) or lot_metrics.find_vin(gibdd.get("key") or ""),
+            "vins_all": lot_metrics.lot_vins(text.upper()),
+            "plate": lot_metrics.find_plate(text),
+            "mileage_km": _mileage(description) or _mileage(title),
+            "photo_url": photos[0]["full"] if photos else None,
+            "photos": photos,
+            "region": region if region in REGIONS.values() else None,
+            "price_start": price_start,
+            "price_current": current or money(str(d.get("current_price") or "")) or price_start,
+            "currency": "RUB",
+            "trade_kind": trade_kind,
+            "trade_section": "Банкротство",
+            "platform": self.platform,
+            "etp_url": url,
+            "applications_start": _iso_msk(d.get("bid_start_date")),
+            "applications_end": bidding_schedule.final_deadline(applications_end, packed) or applications_end,
+            "bidding_periods": packed,
+            "periods": periods,
+            "bidding_start": _iso_msk(d.get("start_date")) if "аукцион" in kind else None,
+            "description": description or title,
+            "efrsb_number": str(bargain.get("efrsb_trade_messageId") or "") or None,
+            "trade_number": str(bargain.get("purchase_num") or "") or None,
+            "lot_number": str(d.get("lot_number") or "") or None,
+            "applications_count": None,
+            "organizer_name": organiser.get("name"),
+            "organizer_phone": phone_digits(organiser.get("phone")),
+            "organizer_email": organiser.get("email"),
+            "manager_name": manager.get("name"),
+            "manager_sro": (organiser.get("sro") or {}).get("short_name"),
+            "debtor_name": debtor.get("name_short") or debtor.get("name"),
+            "debtor_inn": debtor.get("inn"),
+        }
+
+
+COLLECTORS = [TorgGroup(), Mets(), Cdt(), LotOnline(), *FOGSOFT, Alfalot()]
 
 
 # --- фото со страницы лота на площадке ---
@@ -1357,7 +1614,9 @@ COLLECTORS = [TorgGroup(), Mets(), Cdt(), LotOnline(), *FOGSOFT]
 # Остальные крупные площадки (НИС, ELECTRO-TORGI, Фабрикант, РАД, Центр реализации, Профит) фото в
 # странице не отдают - у их лотов остаются фото агрегатора.
 PHOTO_KIND = {"bankrot.torggroup.org": "clean", "au-pro.ru": "clean", "m-ets.ru": "platform",
-              "torgi.cdtrf.ru": "platform", "catalog.lot-online.ru": "clean"}
+              "torgi.cdtrf.ru": "platform", "catalog.lot-online.ru": "clean",
+              # Альфалот: фото витрины без знаков, но уменьшены до 400x400 - фото агрегатора ими не заменяем
+              "ecosystem.hb.ru-msk.vkcloud-storage.ru": "clean"}
 # Площадки, которые не пускают зарубежные адреса (МЭТС отвечает 403): у пользователя с VPN их фото не
 # откроются, поэтому мини-апп показывает их через свой сервер (GET /img, miniapp/backend/app/imgproxy.py).
 PROXY_PHOTO_HOSTS = {"m-ets.ru"}
