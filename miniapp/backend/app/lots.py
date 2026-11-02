@@ -763,6 +763,12 @@ def summary(lot, state, now, favorites):
         "gap_uncertain": gap is not None and bool(lot.get("estimate_uncertain")),
         "deadline": _iso(state["deadline"]),
         "trade": lot["trade"],
+        # публичное предложение: этап и следующая ступень цены - и на экране лота, и в карточке ленты
+        # («Этап 3/10 · дальше 960 000 ₽», 02.11.2026)
+        "period_number": state["period_index"] + 1 if state["period_index"] is not None else None,
+        "periods_total": state["periods_total"],
+        "next_price": state["next"]["price"] if state["next"] else None,
+        "next_price_from": _iso(state["next"]["from"]) if state["next"] else None,
         "region": lot.get("region"),
         "photo": _first_photo(lot),
         # запасные превью: не открылось первое - app.js берёт следующее (lots._photo_sets)
@@ -830,7 +836,6 @@ def detail(lot, now, favorites):
             "is_current": state["period_index"] == i and out["is_open"],
             "is_past": p["bid_end"] <= now,
         })
-    nxt = state["next"]
     out.update({
         "title": lot.get("title"),
         "url": lot.get("url"),
@@ -855,11 +860,7 @@ def detail(lot, now, favorites):
         "description": lot_metrics.description_text(lot.get("description")),
         "photos": lot.get("photos") or [],
         "photo_sets": lot.get("photo_sets") or [],  # запасные наборы фото (lots._photo_sets)
-        "periods": periods,
-        "period_number": state["period_index"] + 1 if state["period_index"] is not None else None,
-        "periods_total": state["periods_total"],
-        "next_price": nxt["price"] if nxt else None,
-        "next_price_from": _iso(nxt["from"]) if nxt else None,
+        "periods": periods,  # этап и следующая ступень (period_number, next_price...) - уже в summary
         "damage": lot["damage"],
         "photo_damage": lot["photo_damage"],
         # подпись кузова из оценки («Внедорожник 5 дв.») - строка «Кузов» на экране лота

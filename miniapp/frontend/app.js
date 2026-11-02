@@ -362,13 +362,21 @@ function card(it) {
   const meta = dotJoin([kmEl(it), regionShort(it.region), it.dtp_count ? `ДТП: ${it.dtp_count}` : null]);
   const specLine = specsShort(it);
   const closedText = (it.fav_state && it.fav_state !== "open" && OUTCOME_TEXT[it.fav_state]) || "Приём заявок завершён";
+  // Форма торгов - чипом перед ценой (02.11.2026): у аукциона цена - нижняя граница и дальше растёт, у публички -
+  // цена сейчас, дальше падает. У закрытых лотов в избранном чип серый.
+  const pp = it.trade === "public_offer";
+  const fmt = h("span", { class: `fmt ${pp ? "pp" : "au"}${it.is_open ? "" : " off"}` }, pp ? "Публичка ↓" : "Аукцион ↑");
+  // у публички до дедлайна действует цена этапа, а заявки принимаются и дальше - по следующей цене
   const deadline = it.is_open
     ? h("div", { class: "deadline" + (isSoon(it.deadline) ? " soon" : "") },
-        `Заявки до ${dShort(it.deadline)} · ${timeLeft(it.deadline, true)}`,
-        it.trade === "public_offer" ? h("span", { class: "tag" }, "ПП") : null,
+        `${pp && it.next_price ? "Цена до" : "Заявки до"} ${dShort(it.deadline)} · ${timeLeft(it.deadline, true)}`,
         it.kind === "multilot" ? h("span", { class: "tag" }, "Мультилот") : null,
         it.listings > 1 ? h("span", { class: "tag" }, `+${it.listings - 1} площ.`) : null)
     : h("div", { class: "deadline" }, closedText);
+  const steps = pp && it.is_open && it.period_number && it.periods_total
+    ? h("div", { class: "steps" }, `Этап ${it.period_number}/${it.periods_total}`
+        + (it.next_price ? ` · дальше ${rub(it.next_price)}` : it.period_number === it.periods_total ? " · последний" : ""))
+    : null;
   const relisted = it.relisted ? h("div", { class: "relisted" }, "Перевыставлен" + priceChange(it.price, it.prev_price)) : null;
   // Карточка - блок со «растянутой» ссылкой на лот (22.10.2026): с клавиатуры (Tab, Enter), Ctrl/Cmd/средней
   // кнопкой - в новой вкладке (адрес /?lot=ID); обычный клик открывает лот внутри приложения. ♡ - поверх ссылки.
@@ -383,13 +391,16 @@ function card(it) {
     thumb,
     h("div", { class: "info" },
       h("div", { class: "name" }, it.name, it.year ? h("span", { class: "yr" }, `, ${it.year}`) : null),
-      // у аукциона в ленте - начальная цена (итоговая определится на торгах): подписываем
-      h("div", { class: "priceline" }, h("span", { class: "price" }, it.trade === "auction" ? h("span", { class: "pfx" }, "старт ") : null, rub(it.price)), gapBadge(it.gap, it.damaged),
+      // у аукциона в ленте - начальная цена (итоговая определится на торгах): «от». Чип формы - строкой ниже,
+      // рядом с процентом к рынку: в узкой колонке телефона чип и семизначная цена в одну строку не входят
+      h("div", { class: "priceline" }, h("span", { class: "price" }, pp ? null : h("span", { class: "pfx" }, "от "), rub(it.price))),
+      h("div", { class: "priceline" }, fmt, gapBadge(it.gap, it.damaged),
         it.gap_uncertain ? h("span", { class: "unsure", title: "Оценка может быть неточной" }, "неточно") : null),
       specLine ? h("div", { class: "specs" }, specLine) : null,
       meta.length ? h("div", { class: "meta" }, meta) : null,
       relisted,
-      deadline),
+      deadline,
+      steps),
     heartButton(it.id, it));
 }
 

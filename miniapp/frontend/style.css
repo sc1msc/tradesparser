@@ -16,6 +16,9 @@
   --wm-lot: #0E9C6B;  /* «lot» в надписи - фирменная мята */
   --neutral-soft: rgba(125, 130, 139, .14);
   --warn: #c77800;
+  /* форма торгов на карточке: аукцион - фиолетовый, публичка - синий (зелёный - «ниже рынка», оранжевый - предупреждения) */
+  --fmt-au: #6a4fd8; --fmt-au-soft: rgba(106, 79, 216, .12);
+  --fmt-pp: #1f7ae0; --fmt-pp-soft: rgba(31, 122, 224, .12);
   /* опасное действие («Удалить поиск»): цвет темы Telegram; в браузере - запасной. Сердечко .fav.on - не он */
   --danger: var(--tg-theme-destructive-text-color, #e5484d);
   --radius: 14px;
@@ -23,9 +26,11 @@
 @media (prefers-color-scheme: dark) {
   :root:not(.tg) {
     --bg: #17191d; --bg2: #0e0f12; --text: #eef0f3; --hint: #8b919b; --link: #5aa5ff;
+    --fmt-au: #a593ff; --fmt-au-soft: rgba(165, 147, 255, .18); --fmt-pp: #5aa5ff; --fmt-pp-soft: rgba(90, 165, 255, .18);
   }
 }
-:root.dark { --wm-lot: #3EE0A1; --green: #2fbf6c; --green-soft: rgba(47, 191, 108, .16); --warn: #e0a23a; }
+:root.dark { --wm-lot: #3EE0A1; --green: #2fbf6c; --green-soft: rgba(47, 191, 108, .16); --warn: #e0a23a;
+  --fmt-au: #a593ff; --fmt-au-soft: rgba(165, 147, 255, .18); --fmt-pp: #5aa5ff; --fmt-pp-soft: rgba(90, 165, 255, .18); }
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body { margin: 0; background: var(--bg2); color: var(--text); }
@@ -113,6 +118,11 @@ input { font: inherit; color: inherit; }
 .gap.good { color: var(--green); background: var(--green-soft); }
 .gap.neutral { color: var(--hint); background: var(--neutral-soft); }
 .gap.warn { color: var(--warn); background: rgba(199, 120, 0, .14); }
+.fmt { font-size: 11px; font-weight: 600; padding: 2px 6px; border-radius: 6px; white-space: nowrap; }
+.fmt.au { color: var(--fmt-au); background: var(--fmt-au-soft); }
+.fmt.pp { color: var(--fmt-pp); background: var(--fmt-pp-soft); }
+.fmt.off { color: var(--hint); background: var(--neutral-soft); }
+.steps { font-size: 13px; color: var(--hint); }
 .unsure { font-size: 11px; color: var(--hint); border: 1px dashed var(--sep); border-radius: 5px; padding: 0 4px; }
 .unsure-note { color: var(--warn); }
 .meta { color: var(--hint); font-size: 13px; }
