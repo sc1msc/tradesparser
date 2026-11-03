@@ -829,10 +829,13 @@ def detail(lot, now, favorites):
     out = summary(lot, state, now, favorites)
     periods = []
     for i, p in enumerate(lot["_periods"]):
+        gap = gap_for(lot, p["price"]) if p["price"] else None
         periods.append({
             "begin": _iso(p["begin"]),
             "bid_end": _iso(p["bid_end"]),
             "price": p["price"],
+            # зазор от рыночной оценки на этом этапе: видно, с какого этапа лот станет интересен (03.11.2026)
+            "gap": round(gap, 1) if gap is not None else None,
             "is_current": state["period_index"] == i and out["is_open"],
             "is_past": p["bid_end"] <= now,
         })

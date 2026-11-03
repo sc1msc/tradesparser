@@ -1300,6 +1300,15 @@ function dtpBlock(lot) {
   return h("div", { class: "block dtp" }, head, asOf, items);
 }
 
+// зазор следующей ступени публички для строки «С … цена снизится до …»: « · −25% к рынку»
+function nextGap(lot) {
+  const periods = lot.periods || [];
+  const p = periods[periods.findIndex((x) => x.is_current) + 1];
+  if (!p || p.gap == null || p.price !== lot.next_price) return null;
+  const r = Math.round(p.gap);
+  return p.gap >= 0.5 ? ` · −${r}% к рынку` : p.gap > -0.5 ? " · ≈ рынок" : ` · +${-r}% к рынку`;
+}
+
 function marketBlock(lot) {
   if (lot.kind === "multilot") {
     return h("div", { class: "block" }, h("h3", {}, "Рынок"),
@@ -1352,13 +1361,15 @@ async function renderLot(id) {
       : h("div", { class: "dl" }, "Приём заявок завершён"),
     lot.bidding_start && lot.trade !== "public_offer" ? h("div", { class: "dl-note" }, `Торги: ${dLong(lot.bidding_start)} МСК`) : null);
 
-  // график без единой известной цены (сайт отдаёт нули) не показываем - одни прочерки
+  // график без единой известной цены (сайт отдаёт нули) не показываем - одни прочерки; у текущего и будущих
+  // этапов - зазор от рыночной оценки, как в шапке (03.11.2026)
+  const damaged = lot.total_damage || (lot.damage || []).length > 0;
   const periods = lot.periods.some((p) => p.price) ? h("div", { class: "block periods" },
     h("h3", {}, "График снижения цены"),
     h("div", { class: "rows" }, lot.periods.map((p) =>
       h("div", { class: "row" + (p.is_current ? " cur" : "") + (p.is_past ? " past" : "") },
         h("span", { class: "k" }, `${p.begin ? dShort(p.begin) + " – " : "до "}${dShort(p.bid_end)}`, p.is_current ? " · сейчас" : ""),
-        h("span", { class: "v" }, rub(p.price)))))) : null;
+        h("span", { class: "v" }, rub(p.price), p.is_past ? null : gapBadge(p.gap, damaged)))))) : null;
 
   // эта же машина: параллельно на других площадках и история всех её торгов
   const listingsBlock = (lot.listings_list || []).length > 1 ? h("div", { class: "block" },
@@ -1407,9 +1418,9 @@ async function renderLot(id) {
       h("h2", {}, lot.name, lot.year ? `, ${lot.year}` : ""),
       h("div", { class: "sub" }, dotJoin([mileage(), regionShort(lot.region)])),
       lot.trade === "auction" ? h("div", { class: "pricecap" }, "Начальная цена") : null,
-      h("div", { class: "bigprice" }, rub(lot.price), gapBadge(lot.gap, lot.total_damage || (lot.damage || []).length > 0)),
+      h("div", { class: "bigprice" }, rub(lot.price), gapBadge(lot.gap, damaged)),
       lot.next_price && lot.is_open ? h("div", { class: "nextstep" },
-        `С ${dShort(lot.next_price_from)} цена снизится до ${rub(lot.next_price)}`) : null);
+        `С ${dShort(lot.next_price_from)} цена снизится до ${rub(lot.next_price)}`, nextGap(lot)) : null);
   const bottomBar = h("div", { class: "bottombar" },
     h("button", { class: "btn share", "aria-label": "Поделиться", html: ICONS.share, onclick: () => shareLot(lot, "bottom") }),
     // площадка торгов; торги без ЭТП - объявление о торгах на ЕФРСБ (Федресурс), а не агрегатор (17.10.2026)

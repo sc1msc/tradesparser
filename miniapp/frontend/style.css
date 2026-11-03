@@ -192,6 +192,7 @@ input { font: inherit; color: inherit; }
 .periods .row.cur { font-weight: 700; }
 .periods .row.past { color: var(--hint); text-decoration: line-through; }
 .periods .row .k { color: inherit; }
+.periods .row .v .gap { margin-left: 6px; }
 
 .warnbox { background: rgba(199, 120, 0, .1); color: var(--warn); }
 /* ДТП (dtpBlock): строка-кнопка раскрывает список; схема ДТП - прозрачный PNG, нужна белая подложка */
