@@ -109,6 +109,7 @@ def current_user(authorization, with_source=False):
     if db.touch_user(int(user["id"]), user.get("username"), user.get("first_name"), _now_iso(),
                      source, ref_code):
         billing.claim_trial(int(user["id"]))  # новый пользователь - пробный Pro (до подарка по ссылке)
+    billing.claim_free(int(user["id"]))  # Pro бесплатно для всех до даты (FREE_UNTIL), тоже до подарков
     billing.claim_pending(int(user["id"]), user.get("username"))  # подарок Pro на ник, если ждал первого входа
     if source not in (None, auth.SHARE_SOURCE, auth.WEB_SOURCE):
         billing.claim_promo(int(user["id"]), source)  # подарочная ссылка автора курса (edu_...)
@@ -187,6 +188,7 @@ def api_web_login(payload: WebLoginPayload):
         source, ref_code = auth.WEB_SOURCE, None
     if db.touch_user(int(user["id"]), user.get("username"), user.get("first_name"), _now_iso(), source, ref_code):
         billing.claim_trial(int(user["id"]))
+    billing.claim_free(int(user["id"]))
     billing.claim_pending(int(user["id"]), user.get("username"))
     if source != auth.SHARE_SOURCE:
         billing.claim_promo(int(user["id"]), source)
@@ -203,6 +205,9 @@ def api_me(authorization: str = Header(default="")):
     trial = billing.trial_notice(uid)  # «вам открыт Pro на 14 дней» новому пользователю - один раз
     if trial:
         me["trial"] = trial
+    free = billing.free_notice(uid)  # «Pro бесплатно для всех до 30 ноября» - один раз
+    if free:
+        me["free"] = free
     if billing.enabled():
         # только признак Pro: что он даёт, пока не решено (wiki/monetization.md)
         me["pro"] = billing.is_pro(uid)

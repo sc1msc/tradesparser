@@ -80,6 +80,9 @@ PLANS = {
     "year": {"title": "12 месяцев", "months": 12, "price": 11900, "early": 7900},
 }
 EARLY_UNTIL = datetime.date.fromisoformat(os.environ.get("HONESTLOT_EARLY_UNTIL", "2026-12-31"))
+# Pro бесплатно для всех до этого дня включительно (решение владельца 03.11.2026: «до 30.11 бесплатно»).
+# Пустое значение в .env - выключено. Как работает - claim_free.
+FREE_UNTIL = os.environ.get("HONESTLOT_FREE_UNTIL", "2026-11-30")
 REMIND_DAYS = 3
 RENEW_ATTEMPTS = 3
 RETRY_HOURS = 24
@@ -148,6 +151,13 @@ CREATE TABLE IF NOT EXISTS trial_grants (
     until       TEXT,
     shown       INTEGER NOT NULL DEFAULT 0,    -- сообщение «вам открыт Pro» уже показано
     created_at  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS free_grants (
+    telegram_id INTEGER NOT NULL,              -- Pro для всех до даты (claim_free): один раз на человека и дату
+    until       TEXT NOT NULL,
+    shown       INTEGER NOT NULL DEFAULT 0,    -- сообщение «Pro бесплатно до ...» уже показано
+    created_at  TEXT NOT NULL,
+    PRIMARY KEY (telegram_id, until)
 );
 CREATE TABLE IF NOT EXISTS pending_grants (
     username    TEXT PRIMARY KEY,              -- ник Telegram в нижнем регистре, без @
@@ -664,6 +674,7 @@ def api_checkout(payload: CheckoutPayload, authorization: str = Header(default="
     if user:
         if db.touch_user(tid, user.get("username"), user.get("first_name"), _iso(now_msk())):
             claim_trial(tid)
+        claim_free(tid)
         claim_pending(tid, user.get("username"))
         claim_promo(tid, user.get("start_param"))
     try:
@@ -752,9 +763,11 @@ def fake_confirm(id: str, paid: int):
 
 # ---------- подарок: бесплатный Pro ----------
 
-def grant(who, months=1, now=None, days=0):
+def grant(who, months=1, now=None, days=0, until=None):
     """Бесплатный Pro на months месяцев (и days дней). who - telegram_id или @ник (пользователь должен
-    хоть раз открыть мини-апп или сайт). -> (telegram_id, новый конец срока)."""
+    хоть раз открыть мини-апп или сайт). -> (telegram_id, новый конец срока).
+    until - не «на срок», а «до даты» (Pro для всех, claim_free): срок, который и так кончается позже,
+    не меняется."""
     now = now or now_msk()
     c = _conn()
     if str(who).startswith("@"):
@@ -770,17 +783,19 @@ def grant(who, months=1, now=None, days=0):
         with c:
             if sub and sub["status"] in ("active", "past_due") and _dt(sub["period_end"]) > now:
                 # действующая подписка (в том числе платная с автопродлением) - продлеваем с её конца
-                end = add_months(_dt(sub["period_end"]), months) + datetime.timedelta(days=days)
+                if until and _dt(sub["period_end"]) >= until:
+                    return tid, _dt(sub["period_end"])
+                end = until or add_months(_dt(sub["period_end"]), months) + datetime.timedelta(days=days)
                 c.execute("UPDATE subscriptions SET period_end = ?, status = 'active', renew_attempts = 0, "
                           "next_attempt_at = NULL, updated_at = ? WHERE telegram_id = ?", (_iso(end), _iso(now), tid))
             elif sub:
-                end = add_months(now, months) + datetime.timedelta(days=days)
+                end = until or add_months(now, months) + datetime.timedelta(days=days)
                 c.execute("UPDATE subscriptions SET plan_id = 'month', price = 0, early = ?, status = 'active', "
                           "autorenew = 0, period_end = ?, payment_method_id = NULL, payment_method_title = NULL, "
                           "renew_attempts = 0, next_attempt_at = NULL, reminded_for = NULL, updated_at = ? "
                           "WHERE telegram_id = ?", (early, _iso(end), _iso(now), tid))
             else:
-                end = add_months(now, months) + datetime.timedelta(days=days)
+                end = until or add_months(now, months) + datetime.timedelta(days=days)
                 c.execute("INSERT INTO subscriptions (telegram_id, email, plan_id, price, early, status, autorenew, "
                           "period_end, created_at, updated_at) VALUES (?, '', 'month', 0, ?, 'active', 0, ?, ?, ?)",
                           (tid, early, _iso(end), _iso(now), _iso(now)))
@@ -967,6 +982,60 @@ def trial_notice(tid):
                 return None
             c.execute("UPDATE trial_grants SET shown = 1 WHERE telegram_id = ?", (tid,))
     return {"days": row["days"], "until": _date_ru(_dt(row["until"]))}
+
+
+# Pro бесплатно для всех до FREE_UNTIL (решение владельца 03.11.2026). Не флаг «всем Pro» в is_pro, а обычный
+# подарочный срок до этой даты - при любом входе (мини-апп, сайт, страница оплаты), как пробный: тогда
+# оплата в эти дни (_extend) начнётся с 1 декабря, а не сгорит, подарок по ссылке автора курса и подарок на ник
+# добавятся сверху, а 1 декабря Pro кончится сам. Подписка, которая и так кончается позже, не меняется.
+_free_seen = set()  # уже проверенные в этом процессе - без запроса к базе на каждый вызов API
+
+
+def free_until():
+    """Конец бесплатного периода (23:59:59 по Москве) или None, если его нет или он прошёл."""
+    try:
+        day = datetime.date.fromisoformat(FREE_UNTIL.strip())
+    except ValueError:
+        return None
+    end = datetime.datetime.combine(day, datetime.time(23, 59, 59), tzinfo=MSK)
+    return end if now_msk() < end else None
+
+
+def claim_free(tid):
+    """Вход пользователя в бесплатный период: Pro до free_until(), один раз на человека. Ошибки входу не
+    мешают."""
+    end = free_until()
+    if not enabled() or not end or (tid, end) in _free_seen:
+        return
+    try:
+        c = _conn()
+        with db._lock:
+            with c:
+                fresh = c.execute("INSERT OR IGNORE INTO free_grants (telegram_id, until, created_at) VALUES (?, ?, ?)",
+                                  (tid, _iso(end), _iso(now_msk()))).rowcount == 1
+        _free_seen.add((tid, end))
+        if not fresh:
+            return
+        _, new_end = grant(tid, 0, until=end)
+        if new_end > end:  # своя подписка дольше - сообщать о бесплатном периоде незачем
+            with db._lock:
+                with c:
+                    c.execute("UPDATE free_grants SET shown = 1 WHERE telegram_id = ? AND until = ?", (tid, _iso(end)))
+        print(f"[Pro для всех] telegram_id {tid} - Pro до {_date_ru(new_end)}", flush=True)
+    except Exception as e:
+        print(f"[Pro для всех] telegram_id {tid}: не выдан ({type(e).__name__}: {e})", flush=True)
+
+
+def free_notice(tid):
+    """Бесплатный период, о котором человеку ещё не сказали: {until} (один раз) или None."""
+    c = _conn()
+    with db._lock:
+        with c:
+            row = c.execute("SELECT until FROM free_grants WHERE telegram_id = ? AND shown = 0", (tid,)).fetchone()
+            if not row:
+                return None
+            c.execute("UPDATE free_grants SET shown = 1 WHERE telegram_id = ?", (tid,))
+    return {"until": _date_ru(_dt(row["until"]))}
 
 
 def claim_pending(tid, username):

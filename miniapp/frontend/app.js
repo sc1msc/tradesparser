@@ -1895,8 +1895,10 @@ async function start() {
   proLocked = me.pro === false;
   state.searchesOn = !!me.searches;
   // пришёл по подарочной ссылке автора курса - сервер уже включил Pro, скажем об этом один раз;
-  // новый пользователь - пробный Pro (с 22.10.2026); при подарке по ссылке хватает сообщения о подарке
+  // новый пользователь - пробный Pro (с 22.10.2026); при подарке по ссылке хватает сообщения о подарке;
+  // Pro бесплатно для всех до даты (с 03.11.2026) - вместо сообщения о пробном, он внутри этого срока
   const proText = me.gift ? "Ваша подписка Pro активна"
+    : me.free ? `Pro бесплатно для всех до ${me.free.until}`
     : me.trial ? `Вам открыт Pro на ${me.trial.days} ${plural(me.trial.days, "день", "дня", "дней")} — до ${me.trial.until}` : null;
   const askWrite = writeAskNeeded(me);  // окно «Разрешите боту писать» - вместо сообщения о Pro
   if (proText && !askWrite) setTimeout(() => toast(proText, null, me.gift ? 5000 : 6000), 600);
