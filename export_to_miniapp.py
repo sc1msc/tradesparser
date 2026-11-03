@@ -596,7 +596,7 @@ def run(dry_run=False, force=False):
             _save_cache(cache)  # чтобы прерванный первый прогон не начинать заново
         time.sleep(config.DELAY_BETWEEN_LOT_REQUESTS)
     cards.report(len(todo))
-    borrowed = borrow_aggregator_photos(rows, cache, session)
+    borrowed = borrow_aggregator_photos(rows, cache, session) if config.BORROW_AGGREGATOR_PHOTOS else 0
     if borrowed:
         print(f"Лотам с площадок без фото взяли фото того же лота у агрегатора: {borrowed}")
     _save_cache(cache)

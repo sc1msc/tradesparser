@@ -652,7 +652,7 @@ def run():
         page += 1
         time.sleep(config.DELAY_BETWEEN_SEARCH_PAGES)
 
-    if not search_broken and not cards.stopped:
+    if config.EXTRA_SEARCH_MAX_PAGES and not search_broken and not cards.stopped:
         print("\nМашины без категории «Легковой транспорт» (поиск «VIN» без категории)...")
         extra = search_uncategorized_cars(session, sheet_state, from_etp, etp_dups, cards, new_lot_ids)
         print(f"  новых: {extra}")
