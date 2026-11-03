@@ -74,7 +74,7 @@
 
 | Где | Константа | Значение | Что |
 |---|---|---|---|
-| `build_lots_current_month.py` | `WINDOW_DAYS` | 30 | окно срока для среза и приложения |
+| `build_lots_current_month.py` | `WINDOW_DAYS` | 60 | окно срока для среза и приложения (до 03.11.2026 — 30) |
 | `lot_metrics.py` | `UNCERTAIN_ESTIMATE_PERCENT` | 90 | порог «оценка может быть неточной» |
 | `lot_metrics.py` | `MAX_PLAUSIBLE_MILEAGE_KM` | 1 000 000 | больше — пробег считается ошибкой |
 | `build_lot_selections.py` | `TOP_GAP_LIMIT`, `BUDGET_LIMIT`, `LUXURY_MIN_PRICE`, `MODEL_MAX_AGE_YEARS` | 50, 1 000 000, 5 000 000, 10 | параметры подборок |
@@ -105,6 +105,7 @@
 | `HONESTLOT_NOTIFY_BOT_TOKEN` | токен бота уведомлений; пусто — уведомления идут от @honestlot_bot |
 | `HONESTLOT_ETP_COLLECT` | `0` — сервер не собирает лоты с площадок (`etp_collect.py`); по умолчанию собирает |
 | `HONESTLOT_TRIAL_DAYS` | пробный Pro новому пользователю при первом входе, дней (по умолчанию 14; 0 — выключено; с 22.10.2026) |
+| `HONESTLOT_FREE_UNTIL` | Pro бесплатно для всех до этого дня включительно, `ГГГГ-ММ-ДД` (по умолчанию `2026-11-30`; пусто — выключено; с 03.11.2026) |
 | `HONESTLOT_SAVED_SEARCHES` | сохранённые поиски и уведомления: пусто — выключены, `all` — всем, `telegram_id` / `@ник` через запятую — только им |
 
 Шаблон — `miniapp/.env.example`.

@@ -6,8 +6,8 @@ r"""
 Зачем. Лот живёт в таблице недолго: строка в "lots" удаляется через
 EXPIRED_LOT_DAYS после окончательного дедлайна (вместе с пробегом TRONK,
 за который заплатили), а оценка Авто.ру живёт только в
-"lots_current_month" и пропадает, как только лот выпал из 30-дневного
-окна. Машина же возвращается: торги не состоялись - её выставляют снова
+"lots_current_month" и пропадает, как только лот выпал из окна среза (60 дней,
+до 03.11.2026 - 30). Машина же возвращается: торги не состоялись - её выставляют снова
 (новым лотом, дешевле), плюс одни и те же торги публикуются параллельно
 на нескольких площадках. Без справочника каждое такое появление - новый
 платный запрос TRONK и новая оценка в браузере.
@@ -47,6 +47,7 @@ import time
 
 import gspread
 
+import config
 import sheets_writer
 
 SHEET_NAME = "vin_cache"
@@ -84,7 +85,8 @@ MILEAGE_FINAL = {"ok", "no_data", "suspicious"}
 # Оценка Авто.ру, которую можно переиспользовать (ошибки и no_mileage - нет).
 # no_price - Авто.ру не знает машину (грузовик, автобус, спецтехника, американский
 # рынок): ответ без цены. Повторять каждый день бессмысленно - как и ok/ambiguous,
-# переоценивается по истечении AUTORU_ESTIMATE_TTL_DAYS.
+# переоценивается по истечении AUTORU_ESTIMATE_TTL_DAYS. Если Авто.ру машину не опознал совсем (нет и
+# марки), - раньше, через config.AUTORU_UNKNOWN_TTL_DAYS (VinCache.autoru).
 AUTORU_FINAL = {"ok", "ambiguous", "no_price"}
 # ДТП: ответ, который не нужно повторять до DTP_TTL_DAYS (ошибки - повторяются).
 DTP_FINAL = {"ok", "no_data"}
@@ -160,6 +162,8 @@ class VinCache:
         if not rec or (rec.get("autoru_status") or "").strip() not in AUTORU_FINAL:
             return None
         checked = _parse_dt(rec.get("autoru_checked_at"))
+        if rec.get("autoru_status", "").strip() == "no_price" and not (rec.get("autoru_mark") or "").strip():
+            ttl_days = min(ttl_days, config.AUTORU_UNKNOWN_TTL_DAYS)
         if checked is None or (now or datetime.datetime.now()) - checked > datetime.timedelta(days=ttl_days):
             return None
         return {f: rec.get(f, "") for f in AUTORU_FIELDS}
