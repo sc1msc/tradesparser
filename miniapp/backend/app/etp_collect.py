@@ -58,6 +58,7 @@ DELAY_SECONDS = 2.0       # пауза между запросами к площ
 REREAD_DAYS = 3           # прочитанный лот перечитывается целиком не чаще (цена, график, фото)
 KEEP_DAYS = 30            # лот хранится столько дней после окончания приёма заявок
 ALERT_REPEAT_HOURS = 24
+LIST_FAILS_TO_ALERT = 2   # список площадки не прочитался столько проходов подряд - сообщение (разовый таймаут - не повод)
 PHOTO_MAX_PER_PASS = 300  # страниц площадок за проход (по PHOTO_DELAY_SECONDS) - около 15 минут
 PHOTO_DELAY_SECONDS = 3.0  # добор фото медленнее остального: 16.10.2026 МЭТС закрыла доступ во время добора
 PHOTO_RECHECK_DAYS = 14   # фото лота перечитываются не чаще (фото у лота почти не меняются)
@@ -124,6 +125,7 @@ def collect(collector, now, get, sleep):
         st["list_error"] = f"{type(e).__name__}: {str(e)[:120]}"
         return st
     st["listed"] = len(stubs)
+    st["seen"] = getattr(collector, "seen", None)  # Fogsoft: строк выдачи всех регионов (0 машин МСК/МО - не сбой)
     known = db.etp_known(collector.host)
     in_feed = {etp_lots.listing_key(u) for u in db.lot_etp_urls()}
     feed_lots = None
@@ -185,14 +187,20 @@ def run_pass(now=None, get=status_refresh.fetch, sleep=time.sleep, send=None):
 
 def _report(stats, now, send=None):
     state = load_state()
+    fails = state.setdefault("list_fails", {})
     for h, s in stats.items():
-        if s["list_error"] or not s["listed"]:
+        if s["list_error"] or not (s["listed"] or s.get("seen")):
+            fails[h] = fails.get(h, 0) + 1
+            if fails[h] < LIST_FAILS_TO_ALERT:
+                continue
             why = f"ошибка: {s['list_error']}" if s["list_error"] else "список пуст"
             status_refresh._alert(state, f"etp_list:{h}", f"HonestLot, сбор лотов с площадок: не читается список "
-                                  f"лотов на {h} ({why}). Площадка закрыла доступ серверу или сменила адреса; "
+                                  f"лотов на {h} ({why}; проходов подряд: {fails[h]}). Площадка закрыла доступ "
+                                  f"серверу или сменила адреса; "
                                   f"новые лоты с неё пока только через агрегатор. Разбор - etp_lots.py.",
                                   now, repeat_hours=ALERT_REPEAT_HOURS, send=send)
             continue
+        fails.pop(h, None)
         attempts = s["new"] + s["reread"] + s["fail"] + s["bad"] + s["not_car"]
         if attempts >= 5 and s["fail"] * 3 >= attempts:
             status_refresh._alert(state, f"etp_read:{h}", f"HonestLot, сбор лотов с площадок: на {h} не открылись "

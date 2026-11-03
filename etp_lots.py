@@ -1028,6 +1028,8 @@ class _FormSession:
 
     user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36"
     timeout = 60
+    retries = 2          # сетевой сбой (таймаут, разрыв соединения) - повтор через retry_pause секунд:
+    retry_pause = 10     # 03.11.2026 centerr и etpugra по разу не ответили, а через час отвечали за 0,2 с
 
     def __init__(self):
         import http.cookiejar
@@ -1041,6 +1043,16 @@ class _FormSession:
             urllib.request.HTTPSHandler(context=ssl._create_unverified_context())).open
 
     def request(self, url, form=None):
+        import time
+        for attempt in range(self.retries + 1):
+            try:
+                return self._request(url, form)
+            except (self._ul.URLError, TimeoutError, ConnectionError) as e:
+                if isinstance(e, self._ul.HTTPError) or attempt == self.retries:
+                    raise
+                time.sleep(self.retry_pause)
+
+    def _request(self, url, form=None):
         from urllib.parse import urlencode
         data = urlencode(form).encode() if form is not None else None
         req = self._ul.Request(url, data=data, headers={"User-Agent": self.user_agent,
@@ -1107,6 +1119,7 @@ class Fogsoft:
         self._debtors = {}                     # путь торгов -> регион должника
         self._pages = {}                       # адрес -> страница лота, прочитанная в этом обходе
         self._organizers = {}                  # адрес -> организатор из строки выдачи
+        self.seen = None                       # строк в выдаче последнего обхода (всех регионов) - etp_collect
 
     def lot_id_from_url(self, url):
         m = self.lot_re.search(url or "")
@@ -1181,6 +1194,8 @@ class Fogsoft:
         rows = {}
         for status in self.statuses:
             rows.update(self._search(session, status, sleep))
+        # список прочитан, даже если машин Москвы и области в нём нет (utpl.ru 03.11.2026) - это не сбой
+        self.seen = len(rows)
         today = datetime.datetime.now().strftime(DATE_FORMAT)
         wanted = {REGIONS[r] for r in regions if r in REGIONS}
         self._pages = {}
@@ -1195,7 +1210,11 @@ class Fogsoft:
             if end and end < today:
                 continue  # «Извещение опубликовано» у давно прошедших торгов (uTender: лоты 2012 года)
             if key not in self._regions:
-                html = get(url)
+                try:
+                    html = get(url)
+                except Exception as e:  # noqa: BLE001 - одна страница не открылась: лот возьмём в следующем обходе
+                    print(f"  {self.host}: страница лота {url} не прочиталась: {e}")
+                    continue
                 if sleep:
                     sleep()
                 self._pages[url] = html
