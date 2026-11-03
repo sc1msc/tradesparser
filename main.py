@@ -78,6 +78,7 @@ import collections
 import datetime
 import json
 import os
+import re
 import time
 
 import requests
@@ -260,6 +261,14 @@ def _save_etp_duplicates(dups):
     os.replace(tmp, ETP_DUPLICATES_FILE)
 
 
+def _keep_borrowed_photos(entry, old):
+    """Свежая запись кэша лота с площадки без фото: фото, взятые у того же лота агрегатора
+    (export_to_miniapp.borrow_aggregator_photos), не теряем."""
+    if not entry["photos"] and (old or {}).get("photos_from") == "aggregator":
+        entry.update({k: old.get(k) for k in ("photos", "photos_from", "agg_photos_checked_at")})
+    return entry
+
+
 def pull_etp_lots(sheet_state, now=None):
     """Лоты, которые сервер мини-аппа собрал прямо с площадок (GET /api/etp-lots), -> новые
     строки листа lots (пачками, sheet_state.append_many). Повторы с тем, что уже в листе,
@@ -289,7 +298,7 @@ def pull_etp_lots(sheet_state, now=None):
         if not lot_id:
             continue
         if lot_id in sheet_state.lot_row:  # уже в листе: свежие фото и описание - в кэш
-            cache[lot_id] = etp_lots.cache_entry(it, it.get("read_at"))
+            cache[lot_id] = _keep_borrowed_photos(etp_lots.cache_entry(it, it.get("read_at")), cache.get(lot_id))
             known += 1
             continue
         if bidding_schedule.is_closed_status(it.get("status")) or                 _final_deadline_passed(it.get("applications_end"), it.get("bidding_periods"), now):
@@ -469,6 +478,100 @@ def _refresh_loop(candidates, session, pending, flush, closed_log, failures):
             closed_log.append((lot_id, f"{lot_data.get('status')} - {r.get('title', '')[:60]}"))
 
 
+def _add_new_lot(lot_stub, session, sheet_state, from_etp, etp_dups, cards, new_lot_ids):
+    """Лот из выдачи поиска агрегатора -> строка листа, если его ещё нет. -> "added" / "skip" /
+    "stop" (карточки не читаются подряд - CardFailures: поиск пора остановить)."""
+    lot_id = lot_stub["lot_id"]
+    if lot_id in sheet_state.lot_row or lot_id in etp_dups:
+        return "skip"  # уже занесён раньше (или пришёл с площадки) - не тратим лишние запросы
+
+    print(f"  Новый лот {lot_id}: {lot_stub['title']}")
+    time.sleep(config.DELAY_BETWEEN_LOT_REQUESTS)
+
+    try:
+        lot_html = fetch(lot_stub["url"], session)
+    except requests.RequestException as e:
+        print(f"    Не удалось загрузить карточку лота: {e}")
+        return "stop" if cards.fail(e) else "skip"
+
+    lot_data = parse_lot.parse_lot_html(lot_html, url=lot_stub["url"])
+    if lot_data.get("parse_error"):
+        # Нет данных лота: страница-призрак (агрегатор создал и удалил лот -
+        # 01.10.2026 так было с лотом 7159530) или сбой сайта. Пустую строку
+        # в таблицу не заносим; если лот настоящий - занесётся в следующий раз.
+        # Призрак - редкость; много таких подряд - сменилась вёрстка карточки.
+        print(f"    на странице нет данных лота ({lot_data['parse_error']}) - не заношу")
+        return "stop" if cards.fail(lot_data["parse_error"]) else "skip"
+    cards.ok()
+    if _final_deadline_passed(lot_data.get("applications_end"), lot_data.get("bidding_periods"),
+                              datetime.datetime.now()):
+        print(f"    приём заявок закончился {lot_data.get('applications_end')} - не заношу")
+        return "skip"
+
+    same, why = from_etp.find(lot_data)
+    if same:
+        print(f"    уже пришёл с площадки (лот {same}: {why}) - не заношу")
+        etp_dups[lot_id] = same
+        return "skip"
+
+    # пробег: сначала то, что нашли в самой карточке лота,
+    # иначе - то, что удалось вытащить из заголовка/описания на странице поиска
+    mileage = lot_data.get("mileage_km") or lot_stub.get("mileage_km")
+
+    row = dict(lot_data)
+    row["mileage_km"] = mileage
+    row["scraped_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+    row["status_checked_at"] = row["scraped_at"]
+
+    sheet_state.upsert(row)
+    new_lot_ids.add(lot_id)
+    return "added"
+
+
+# Не легковая машина, хотя в названии «автомобиль» и VIN: грузовики, фургоны, прицепы (в «Легковом
+# транспорте» агрегатора их нет, а без категории и в «Коммерческом» - полно).
+_COMMERCIAL_RE = re.compile(r"грузов|фургон|прицеп|автобус|самосвал|тягач|бортов|спецтехник|эвакуатор|автокран", re.I)
+
+
+def _uncategorized_car(lot_stub):
+    """Лот поиска без подкатегории (category_ids: [1] «Транспорт и техника», [40] или пусто), а по названию -
+    легковая машина: не грузовик, не фургон, не прицеп. Лоты «Коммерческого транспорта» ([1, 3, 51] и т.п.) не
+    берём: там среди редких легковых (Opel Astra у ELECTRO-TORGI) - краны, прицепы, Газели и права требования
+    (03.11.2026: 289 кандидатов с ними против 162 без них, из 36 машин сверки с tbankrot - 28 и 26)."""
+    title = (lot_stub.get("title") or "").replace("*^^", "").replace("^^*", "")  # подсветка слова поиска
+    return set(lot_stub.get("category_ids") or []) <= {1, 40} and etp_lots.is_vehicle(title) \
+        and not _COMMERCIAL_RE.search(title)
+
+
+def search_uncategorized_cars(session, sheet_state, from_etp, etp_dups, cards, new_lot_ids):
+    """Машины, которые агрегатор не отнёс к «Легковому транспорту» (с 03.11.2026): оставил в «Транспорт и
+    техника» без подкатегории (или вообще без категории). 03.11 так у 33 машин Москвы и области,
+    которые tbankrot показывает легковыми (НИС, ELECTRO-TORGI, ТоргГрупп, АукционПРО...), а поиск с
+    категорией «Легковой» их не видит. Фильтра «только родительская категория» у поиска нет, поэтому - поиск
+    по тексту «VIN» без категории (находит и по описанию), всю выдачу (~110 страниц: такие лоты бывают и
+    месячной давности), из неё - машины без подкатегории (_uncategorized_car). -> число новых лотов."""
+    added = 0
+    for page in range(1, config.EXTRA_SEARCH_MAX_PAGES + 1):
+        url = parse_search.build_search_url(page=page, params=config.EXTRA_SEARCH_PARAMS)
+        try:
+            html = fetch(url, session)
+        except requests.RequestException as e:
+            print(f"  Поиск машин без категории прервался на странице {page}: {e}")
+            break
+        result = parse_search.parse_search_html(html)
+        for lot_stub in result["lots"]:
+            if not _uncategorized_car(lot_stub):
+                continue
+            outcome = _add_new_lot(lot_stub, session, sheet_state, from_etp, etp_dups, cards, new_lot_ids)
+            if outcome == "stop":
+                return added
+            added += outcome == "added"
+        if not result["has_next"]:
+            break
+        time.sleep(config.DELAY_BETWEEN_SEARCH_PAGES)
+    return added
+
+
 def run():
     session = requests.Session()
 
@@ -534,55 +637,10 @@ def run():
             print("  " + "!" * 70)
 
         for lot_stub in result["lots"]:
-            lot_id = lot_stub["lot_id"]
-            if lot_id in sheet_state.lot_row or lot_id in etp_dups:
-                continue  # уже занесён раньше (или пришёл с площадки) - не тратим лишние запросы
-
-            print(f"  Новый лот {lot_id}: {lot_stub['title']}")
-            time.sleep(config.DELAY_BETWEEN_LOT_REQUESTS)
-
-            try:
-                lot_html = fetch(lot_stub["url"], session)
-            except requests.RequestException as e:
-                print(f"    Не удалось загрузить карточку лота: {e}")
-                if cards.fail(e):
-                    break
-                continue
-
-            lot_data = parse_lot.parse_lot_html(lot_html, url=lot_stub["url"])
-            if lot_data.get("parse_error"):
-                # Нет данных лота: страница-призрак (агрегатор создал и удалил лот -
-                # 01.10.2026 так было с лотом 7159530) или сбой сайта. Пустую строку
-                # в таблицу не заносим; если лот настоящий - занесётся в следующий раз.
-                # Призрак - редкость; много таких подряд - сменилась вёрстка карточки.
-                print(f"    на странице нет данных лота ({lot_data['parse_error']}) - не заношу")
-                if cards.fail(lot_data["parse_error"]):
-                    break
-                continue
-            cards.ok()
-            if _final_deadline_passed(lot_data.get("applications_end"), lot_data.get("bidding_periods"),
-                                      datetime.datetime.now()):
-                print(f"    приём заявок закончился {lot_data.get('applications_end')} - не заношу")
-                continue
-
-            same, why = from_etp.find(lot_data)
-            if same:
-                print(f"    уже пришёл с площадки (лот {same}: {why}) - не заношу")
-                etp_dups[lot_id] = same
-                continue
-
-            # пробег: сначала то, что нашли в самой карточке лота,
-            # иначе - то, что удалось вытащить из заголовка/описания на странице поиска
-            mileage = lot_data.get("mileage_km") or lot_stub.get("mileage_km")
-
-            row = dict(lot_data)
-            row["mileage_km"] = mileage
-            row["scraped_at"] = datetime.datetime.now().isoformat(timespec="seconds")
-            row["status_checked_at"] = row["scraped_at"]
-
-            sheet_state.upsert(row)
-            new_lot_ids.add(lot_id)
-            total_new += 1
+            added = _add_new_lot(lot_stub, session, sheet_state, from_etp, etp_dups, cards, new_lot_ids)
+            if added == "stop":
+                break
+            total_new += added == "added"
 
         if cards.stopped:
             print("\nКарточки лотов не читаются - поиск останавливаю, остальное - в следующий прогон.")
@@ -593,6 +651,12 @@ def run():
 
         page += 1
         time.sleep(config.DELAY_BETWEEN_SEARCH_PAGES)
+
+    if not search_broken and not cards.stopped:
+        print("\nМашины без категории «Легковой транспорт» (поиск «VIN» без категории)...")
+        extra = search_uncategorized_cars(session, sheet_state, from_etp, etp_dups, cards, new_lot_ids)
+        print(f"  новых: {extra}")
+        total_new += extra
 
     print(f"\nДобавлено новых лотов: {total_new}")
     cards.report()

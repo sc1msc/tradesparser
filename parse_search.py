@@ -49,6 +49,7 @@ def build_search_url(page=1, params=None):
     query = dict(DEFAULT_SEARCH_PARAMS)
     if params:
         query.update(params)
+    query = {k: v for k, v in query.items() if v is not None}  # None - убрать параметр (категорию)
     query["page"] = page
     return f"{BASE_DOMAIN}/search?{urlencode(query)}"
 
@@ -98,6 +99,7 @@ def _parse_item(item):
         "trade_type": item.get("trade_type_title"),
         "trade_kind": item.get("trade_form"),
         "status": item.get("status"),
+        "category_ids": item.get("category_ids") or [],  # 1 - «Транспорт и техника», 2 - «Легковой транспорт»
         "vin": _extract_vin(title),
         "plate": lot_metrics.find_plate(title),
         "year": _extract_year(title),

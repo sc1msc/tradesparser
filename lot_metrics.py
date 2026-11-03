@@ -185,8 +185,20 @@ _VIN_TYPO_RE = re.compile(r"(?<![A-Z0-9])[A-Z0-9]*[IOQ][A-Z0-9]*(?![A-Z0-9])")
 _VIN_TYPO_FIX = str.maketrans("IOQ", "100")
 
 
+# VIN, склеенный со следующим словом: «(VIN):XTC11113060332646Тип ТС» (АукционПРО, 03.11.2026). После замены
+# кириллицы-двойников латиницей «Тип» начинается с латинской T, и VIN «не кончается» - 17 знаков не находятся.
+# Слово по-русски (заглавная + строчная кириллица) после латиницы/цифры отделяем пробелом; VIN, набранный
+# кириллицей-двойниками целиком (все заглавные), это не трогает.
+_GLUED_WORD_RE = re.compile(r"(?<=[A-Za-z0-9])(?=[А-ЯЁ][а-яё])")
+
+
+def _unglue(text):
+    return _GLUED_WORD_RE.sub(" ", text or "")
+
+
 def find_vin(text):
     """Первый VIN в тексте лота (см. lot_vins) или None. Нет обычного - номер с I/O/Q вместо 1/0."""
+    text = _unglue(text)
     vins = lot_vins(text)
     if vins:
         return vins[0]
@@ -207,7 +219,7 @@ def lot_vins(text):
     # VIN ищем в тексте с латиницей вместо двойников, а метку "кузов/шасси"
     # перед ним - в исходном (иначе "КУЗОВ" превратился бы в "KYZOB");
     # замена буква в букву, позиции совпадают
-    upper = (text or "").upper()
+    upper = _unglue(text).upper()
     latin = upper.translate(VIN_CYR_LOOKALIKES)
     vins = []
     for m in _VIN_RE.finditer(latin):

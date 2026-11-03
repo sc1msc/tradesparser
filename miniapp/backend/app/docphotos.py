@@ -23,6 +23,7 @@ import io
 import json
 import os
 import re
+import ssl
 import urllib.error
 import urllib.request
 
@@ -53,9 +54,17 @@ def _get(url, as_json=False):
     h = status_refresh.check_paused(url)
     status_refresh._wait_interval(h)  # НИС банит за частые запросы - общий с проверкой статусов интервал
     req = urllib.request.Request(url, headers={"User-Agent": status_refresh.USER_AGENT})
+    timeout = status_refresh.HOST_TIMEOUT.get(h, 90)
     try:
-        with urllib.request.urlopen(req, timeout=status_refresh.HOST_TIMEOUT.get(h, 90)) as resp:
-            data = resp.read(MAX_FILE_BYTES + 1)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = resp.read(MAX_FILE_BYTES + 1)
+        except urllib.error.URLError as e:
+            # Профит подписан российским корневым сертификатом, которого нет в образе (как в status_refresh.fetch)
+            if isinstance(e, urllib.error.HTTPError) or not isinstance(e.reason, ssl.SSLCertVerificationError):
+                raise
+            with urllib.request.urlopen(req, timeout=timeout, context=ssl._create_unverified_context()) as resp:
+                data = resp.read(MAX_FILE_BYTES + 1)
     except urllib.error.HTTPError as e:
         status_refresh.note_response(h, e.code)
         raise
@@ -148,7 +157,9 @@ def attachment_photos(files, get=_get):
                                             or IMAGE_FILE_RE.search(name)):
             continue
         for jpeg in images_from_file(get(url)):
-            out.append(save(jpeg))
+            photo = save(jpeg)
+            if photo not in out:  # тот же снимок отдельным файлом и в PDF «Фото» (Профит, 03.11.2026)
+                out.append(photo)
             if len(out) >= MAX_PHOTOS:
                 return out
     return out

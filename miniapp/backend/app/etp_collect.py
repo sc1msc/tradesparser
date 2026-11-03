@@ -227,8 +227,9 @@ def photo_candidates(now):
         host = etp_lots.etp_status.host(r["etp_url"])
         if host not in etp_lots.REPLACE_PHOTO_HOSTS and host not in etp_lots.DOC_PHOTO_HOSTS:
             continue
-        # лоты, собранные с площадок, - свои фото у них уже есть; кроме ЦДТ без фото (документы, docphotos)
-        if etp_lots.is_etp_lot_id(r["lot_id"]) and not (host == CDT_HOST and (r["photos"] or "[]") == "[]"):
+        # лоты, собранные с площадок, - свои фото у них уже есть; кроме ЦДТ без фото и Профита (документы, docphotos)
+        if etp_lots.is_etp_lot_id(r["lot_id"]) and not (host in (CDT_HOST, "etp-profit.ru")
+                                                         and (r["photos"] or "[]") == "[]"):
             continue
         if r["etp_photos_at"] and not _stale(r["etp_photos_at"], now, PHOTO_RECHECK_DAYS):
             continue
@@ -257,7 +258,8 @@ def _cdt_doc_photos(url):
 
 def _doc_photos(url, html):
     """Фото, которые сервер сохраняет у себя (docphotos): ЦДТ - документы торгов, НИС - уменьшенные оригиналы со
-    страницы, Центр реализации - PDF «ФОТО» в документах лота. None - не вышло или не наша площадка."""
+    страницы, Центр реализации - PDF «ФОТО» в документах лота, Профит - jpg и PDF в документах лота. None - не
+    вышло или не наша площадка."""
     host = etp_lots.etp_status.host(url)
     try:
         if host == CDT_HOST:
@@ -267,6 +269,8 @@ def _doc_photos(url, html):
             return docphotos.remote_photos(urls) or None if urls else None
         if host == "bankrupt.centerr.ru":
             return docphotos.attachment_photos(etp_lots.centerr_attachments(html)) or None
+        if host == "etp-profit.ru":  # Профит: jpg с телефона по 4-7 МБ и PDF «Фото» в документах лота
+            return docphotos.attachment_photos(etp_lots.profit_attachments(url, html)) or None
     except status_refresh.HostPaused:
         raise
     except Exception as e:

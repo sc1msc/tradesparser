@@ -205,6 +205,40 @@ def is_ghost(entry):
     return since is not None and since >= GHOST_CONFIRM_HOURS
 
 
+def borrow_aggregator_photos(rows, cache, session):
+    """Лоты с площадок без фото -> фото того же лота у агрегатора (с 03.11.2026). Часть площадок фото не отдаёт
+    (АукционПРО - совсем, ТоргГрупп и ЦДТ - у части лотов), а агрегатор те же торги иногда публикует с фото
+    (из документов ЕФРСБ): тогда main кладёт его лот в повторы (etp_duplicates.json: лот агрегатора -> лот с
+    площадки). 03.11 так было у 22 из 70 таких лотов без фото. Фото агрегатора - с его водяным знаком, но
+    лучше «Нет фото» (приоритет владельца: фото на как можно большем числе лотов). Проверка - раз в
+    MINIAPP_DETAILS_REFRESH_DAYS на лот. -> сколько лотов получили фото."""
+    by_etp = {}
+    for agg_id, etp_id in main._load_etp_duplicates().items():
+        by_etp.setdefault(str(etp_id), []).append(str(agg_id))
+    got = 0
+    for row in rows:
+        lot_id = lot_id_of(row)
+        entry = cache.get(lot_id)
+        if not entry or entry.get("photos") or lot_id not in by_etp or not etp_lots.is_etp_lot_id(lot_id):
+            continue
+        last = _hours_since(entry.get("agg_photos_checked_at"))
+        if last is not None and last < config.MINIAPP_DETAILS_REFRESH_DAYS * 24:
+            continue
+        agg_id = max(by_etp[lot_id], key=int)  # последний лот агрегатора с этими торгами
+        try:
+            details = fetch_details(f"https://{etp_status.AGGREGATOR_HOST}/lot/{agg_id}", session)
+        except Exception as e:  # noqa: BLE001 - нет так нет, попробуем в следующий раз
+            print(f"  {lot_id}: фото у агрегатора (лот {agg_id}) не получены: {str(e)[:100]}")
+            continue
+        finally:
+            time.sleep(config.DELAY_BETWEEN_LOT_REQUESTS)
+        entry["agg_photos_checked_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+        if details.get("photos"):
+            entry["photos"], entry["photos_from"] = details["photos"], "aggregator"
+            got += 1
+    return got
+
+
 def _needs_refresh(entry, lot_id=None):
     if etp_lots.is_etp_lot_id(lot_id):
         return False  # лот с площадки: кэш заполняет main.pull_etp_lots, у агрегатора карточки нет
@@ -561,8 +595,11 @@ def run(dry_run=False, force=False):
         if i % 20 == 0:
             _save_cache(cache)  # чтобы прерванный первый прогон не начинать заново
         time.sleep(config.DELAY_BETWEEN_LOT_REQUESTS)
-    _save_cache(cache)
     cards.report(len(todo))
+    borrowed = borrow_aggregator_photos(rows, cache, session)
+    if borrowed:
+        print(f"Лотам с площадок без фото взяли фото того же лота у агрегатора: {borrowed}")
+    _save_cache(cache)
 
     ghosts = [r for r in rows if is_ghost(cache.get(lot_id_of(r)))]
     if ghosts:
