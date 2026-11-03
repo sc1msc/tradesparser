@@ -1810,7 +1810,7 @@ class Alfalot:
 class Profit:
     """Новый сайт Профита (etp-profit.ru, с осени 2026; проверено 03.11.2026) - обычные страницы без скриптов.
     Список - /lots?search=true&status_id=N (15 лотов на страницу, вся Россия, все виды имущества; фильтра
-    региона нет): статусы 2 «Объявлен», 3 «Идет прием заявок», 99 «Ожидание начала следующего шага» (публичное
+    региона нет; порядок строк плавает - читаем кусками по дате окончания, _rows_between): статусы 2 «Объявлен», 3 «Идет прием заявок», 99 «Ожидание начала следующего шага» (публичное
     предложение между этапами). В строке списка - название (обрезано), сроки приёма заявок, номер и статус
     торгов, должник и цена. Машины отбираем по названию (is_vehicle), регион - по тексту лота
     (property_region), а если место не названо - по должнику со страницы торгов (ИНН, суд, номер дела ->
@@ -1828,7 +1828,9 @@ class Profit:
     platform = "Профит"
     base = "https://etp-profit.ru"
     statuses = (2, 3, 99)
-    max_pages = 80        # 15 лотов на страницу; 03.11.2026 «Идет прием заявок» - 44 страницы
+    page_size = 15
+    max_pages = 20        # листание одного дня (_rows_between), защита от бесконечного цикла
+    horizon_days = 400    # окончание приёма заявок - не дальше (публички бывают по полгода)
     lot_re = re.compile(r"/([a-z]{3,5})/(\d+)/lots/(\d+)")
 
     def __init__(self):
@@ -1927,20 +1929,45 @@ class Profit:
             self._debtors[trade_path] = (region, fields)
         return self._debtors[trade_path]
 
+    def _rows_between(self, get, status, first, last, sleep=None):
+        """Строки списка со статусом status и окончанием приёма заявок с first по last (даты). Порядок строк в
+        списке площадки плавает: 03.11.2026 при листании 44 страниц «Идет прием заявок» из 652 строк
+        уникальных было 405-442 - лоты повторялись, а часть не попадала ни на одну страницу. Поэтому список
+        делим по дате окончания пополам, пока кусок не уместится на одну страницу (меньше 15 строк); день,
+        где лотов больше страницы, - листаем дважды. Конец диапазона у площадки - «до 00:00 этого дня» (с 05.11 по
+        05.11 - пусто), поэтому в запрос идёт следующий день."""
+        url = (f"{self.base}/lots?search=true&status_id={status}&applications_end_date_from={first:%d.%m.%Y}"
+               f"&applications_end_date_to={last + datetime.timedelta(days=1):%d.%m.%Y}")
+        found = self._rows(get(url))
+        if sleep:
+            sleep()
+        if len(found) < self.page_size:
+            return found
+        if first < last:
+            mid = first + (last - first) // 2
+            return (self._rows_between(get, status, first, mid, sleep)
+                    + self._rows_between(get, status, mid + datetime.timedelta(days=1), last, sleep))
+        out = {}
+        for _ in range(2):
+            for page in range(1, self.max_pages + 1):
+                rows = self._rows(get(f"{url}&page={page}"))
+                for r in rows:
+                    out.setdefault(r["path"], r)
+                if sleep:
+                    sleep()
+                if len(rows) < self.page_size:
+                    break
+        return list(out.values())
+
     def list_lots(self, get, regions=REGIONS, sleep=None):
         """-> [stub] машин Москвы и области: url, key, lot_number, trade_number, title, price_start,
         applications_end, list_status, region."""
         rows = {}
+        today = datetime.date.today()
         for status in self.statuses:
-            for page in range(1, self.max_pages + 1):
-                found = self._rows(get(f"{self.base}/lots?search=true&status_id={status}&page={page}"))
-                new = [r for r in found if r["path"] not in rows]
-                for r in found:
-                    rows.setdefault(r["path"], r)
-                if sleep:
-                    sleep()
-                if len(found) < 15 or not new:
-                    break
+            for r in self._rows_between(get, status, today - datetime.timedelta(days=1),
+                                        today + datetime.timedelta(days=self.horizon_days), sleep):
+                rows.setdefault(r["path"], r)
         if not rows:
             raise ValueError("Профит: список лотов пуст")
         today = datetime.datetime.now().strftime(DATE_FORMAT)
