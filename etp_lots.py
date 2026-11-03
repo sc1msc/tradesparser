@@ -1620,7 +1620,8 @@ class Alfalot:
         }
 
 
-COLLECTORS = [TorgGroup(), Mets(), Cdt(), LotOnline(), *FOGSOFT, Alfalot()]
+# Альфалот - до Fogsoft: читается за минуты, а восемь площадок Fogsoft - больше часа
+COLLECTORS = [TorgGroup(), Mets(), Cdt(), LotOnline(), Alfalot(), *FOGSOFT]
 
 
 # --- фото со страницы лота на площадке ---
