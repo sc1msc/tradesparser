@@ -641,6 +641,8 @@ def _prepare(lot, models_index=None):
         prev_end = end
     lot["_periods"] = periods
     lot["_closed_status"] = bidding_schedule.is_closed_status(lot.get("status"))
+    # «Приём заявок завершён», «Обработка заявок»: итога ещё нет - не в ленте, но не закрыт (перепроверяется)
+    lot["_pending_status"] = bidding_schedule.is_pending_status(lot.get("status"))
     return lot
 
 
@@ -719,6 +721,7 @@ def is_open(lot, state, now):
     торги не отменены/не завершены."""
     return bool(lot.get("in_source")) and state["deadline"] is not None \
         and state["deadline"] > now and not lot["_closed_status"] and not lot.get("_etp_pending") \
+        and not lot["_pending_status"] \
         and lot["kind"] not in lot_metrics.EXCLUDED_KINDS
 
 
@@ -879,6 +882,8 @@ def outcome(lot, state, now):
     """open / awaiting (приём заявок закончился, итога ещё нет) / failed /
     done / cancelled / suspended."""
     status = (lot.get("status") or "").lower()
+    if lot["_pending_status"]:
+        return "awaiting"  # «Приём заявок завершён» - не «завершены»: итог ещё не подведён
     for marker, value in OUTCOMES:
         if marker in status:
             return value

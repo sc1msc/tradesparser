@@ -52,6 +52,14 @@ DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 # (miniapp/backend/app/lots.py, CLOSED_STATUS_MARKERS).
 # "не состоял" - с 15.10.2026: итог «Торги не состоялись» приходит и со страницы ЭТП (etp_status.py).
 CLOSED_STATUS_MARKERS = ("отмен", "заверш", "приостанов", "аннулир", "не состоял")
+# Итог ещё не подведён - это НЕ закрытые торги (с 03.11.2026). Агрегатор пишет «Приём заявок завершён» у
+# публички между этапами (этап кончился, следующий ещё не начат), ТоргГрупп - «Обработка заявок»; через
+# несколько часов там снова «Идёт приём заявок». Раньше «заверш» делал такой лот закрытым навсегда: его
+# выкидывал срез, ПК и сервер больше не перечитывали карточку - 03.11 так застряли 18 идущих публичек.
+# Теперь лот только скрыт из ленты (lots.py, _pending_status) и перепроверяется, пока не придёт итог.
+PENDING_STATUS_MARKERS = ("прием заявок заверш", "прием заявок окончен", "прием заявок закончен", "обработка заявок",
+                          "подведение итогов", "подводятся итоги", "определение участников",
+                          "рассмотрение заявок")
 
 
 def is_public_offer(trade_kind):
@@ -60,7 +68,15 @@ def is_public_offer(trade_kind):
     return "публичн" in (trade_kind or "").lower()
 
 
+def is_pending_status(status):
+    """Приём заявок кончился, итога ещё нет (между этапами публички, подведение итогов)."""
+    status = (status or "").lower().replace("ё", "е")
+    return any(m in status for m in PENDING_STATUS_MARKERS)
+
+
 def is_closed_status(status):
+    if is_pending_status(status):
+        return False
     status = (status or "").lower()
     return any(m in status for m in CLOSED_STATUS_MARKERS)
 
