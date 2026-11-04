@@ -235,8 +235,10 @@ def run():
         if vin not in donors and cache.mileage(vin):
             donors[vin] = cache.mileage(vin)
     reused = [r for r in candidates if _vin(r) in donors]
-    for r in reused:
-        sheets_writer.batch_set_cells(worksheet, r["_row_num"], updates_from_donor(donors[_vin(r)]))
+    header = worksheet.row_values(sheets_writer.HEADER_ROW)
+    # одним запросом на все строки: по запросу на строку 300+ копий упирались в квоту Google (04.11.2026)
+    sheets_writer.batch_set_rows(worksheet, {r["_row_num"]: updates_from_donor(donors[_vin(r)]) for r in reused},
+                                 header=header)
     if reused:
         print(f"Скопировано без запроса к TRONK (этот VIN уже проверен в другом лоте): {len(reused)}")
 
@@ -318,8 +320,7 @@ def run():
             # купленный пробег оттуда бесплатно, а не оплатит этот VIN снова.
             if updates["mileage_probeg_status"] in vin_cache.MILEAGE_FINAL:
                 cache.update(vin, {f: updates.get(f) for f in vin_cache.MILEAGE_FIELDS})
-            for r in vin_rows:
-                sheets_writer.batch_set_cells(worksheet, r["_row_num"], updates)
+            sheets_writer.batch_set_rows(worksheet, {r["_row_num"]: updates for r in vin_rows}, header=header)
 
             print(f"  -> {updates['mileage_probeg_status']} (TRONK: {fields['mileage_km']} на {fields['mileage_date']}, "
                   f"на сегодня: {estimated}, источник: {fields['mileage_source']})")

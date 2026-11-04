@@ -1205,6 +1205,22 @@ def debtor_region(region_text=None, inn=None, court=None, case_number=None):
 # --- Fogsoft iTender (Центр реализации, АРБбитЛот, Уральская ЭТП, ЮГРА, ОТП, СОПТ-ЮЭТП, Тендер.Один,
 # МЕТА-ИНВЕСТ, uTender) ---
 
+def legacy_tls_context(verify=True):
+    """TLS для старых серверов (IIS 7.5 у ЮГРЫ): в образе Python с OpenSSL 3.5, уровень защиты по умолчанию
+    (SECLEVEL=2) отбрасывает их шифры, и сервер рвёт соединение («Connection reset by peer»), хотя с хоста ВМ
+    (OpenSSL 3.0) и из браузера страница открывается (04.11.2026). SECLEVEL=1 - только повтор после разрыва,
+    страницы мы лишь читаем."""
+    import ssl
+    ctx = ssl.create_default_context() if verify else ssl._create_unverified_context()
+    ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
+    return ctx
+
+
+def is_connection_reset(e):
+    """URLError из-за разрыва соединения сервером - кандидат на повтор с legacy_tls_context."""
+    return isinstance(getattr(e, "reason", None), ConnectionResetError) or isinstance(e, ConnectionResetError)
+
+
 class _FormSession:
     """Сессия для поиска на ASP.NET WebForms: куки и отправка формы (POST). Общий get модуля (на сервере -
     status_refresh.fetch) умеет только GET, а выдача Fogsoft - postback формы поиска со скрытым
@@ -1226,6 +1242,8 @@ class _FormSession:
         self._open_unverified = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(jar),
             urllib.request.HTTPSHandler(context=ssl._create_unverified_context())).open
+        self._open_legacy = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(jar), urllib.request.HTTPSHandler(context=legacy_tls_context())).open
 
     def request(self, url, form=None):
         import time
@@ -1245,9 +1263,14 @@ class _FormSession:
         try:
             resp = self._open(req, timeout=self.timeout)
         except self._ul.URLError as e:
-            if isinstance(e, self._ul.HTTPError) or "CERTIFICATE" not in str(e.reason).upper():
+            if isinstance(e, self._ul.HTTPError):
                 raise
-            resp = self._open_unverified(req, timeout=self.timeout)
+            if is_connection_reset(e):
+                resp = self._open_legacy(req, timeout=self.timeout)
+            elif "CERTIFICATE" in str(e.reason).upper():
+                resp = self._open_unverified(req, timeout=self.timeout)
+            else:
+                raise
         with resp:
             raw = resp.read()
         return raw.decode(resp.headers.get_content_charset() or "utf-8", errors="replace")

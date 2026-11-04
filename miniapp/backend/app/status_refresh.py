@@ -195,10 +195,15 @@ def fetch(url):
         try:
             page = _read(urllib.request.urlopen(req, timeout=HOST_TIMEOUT.get(h, FETCH_TIMEOUT)))
         except urllib.error.URLError as e:
-            if isinstance(e, urllib.error.HTTPError) or not isinstance(e.reason, ssl.SSLCertVerificationError):
+            if isinstance(e, urllib.error.HTTPError):
                 raise
-            page = _read(urllib.request.urlopen(req, timeout=HOST_TIMEOUT.get(h, FETCH_TIMEOUT),
-                                                context=ssl._create_unverified_context()))
+            if etp_lots.is_connection_reset(e):  # старый IIS (ЮГРА) рвёт TLS образа - etp_lots.legacy_tls_context
+                ctx = etp_lots.legacy_tls_context()
+            elif isinstance(e.reason, ssl.SSLCertVerificationError):
+                ctx = ssl._create_unverified_context()
+            else:
+                raise
+            page = _read(urllib.request.urlopen(req, timeout=HOST_TIMEOUT.get(h, FETCH_TIMEOUT), context=ctx))
     except urllib.error.HTTPError as e:
         note_response(h, e.code)
         raise

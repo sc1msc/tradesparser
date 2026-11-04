@@ -509,20 +509,30 @@ def batch_set_cells(worksheet, row_num, updates):
     updates: {имя_колонки: значение}. Пустые/None значения пропускаем -
     незачем стирать то, чего не получили, пустой строкой.
     """
-    header = worksheet.row_values(HEADER_ROW)
+    batch_set_rows(worksheet, {row_num: updates})
+
+
+def batch_set_rows(worksheet, updates_by_row, header=None, chunk=500):
+    """
+    То же, что batch_set_cells, но для многих строк сразу: {номер_строки: {колонка: значение}}
+    уходит одним запросом (по chunk ячеек), шапка читается один раз. 04.11.2026 шаг 2 копировал
+    уже купленный пробег в 300+ строк по запросу на строку (окно среза стало 60 дней) и упал
+    на квоте Google - 60 записей в минуту. На 429 запись ждёт минуту и повторяется (retry_write).
+    """
+    header = header or worksheet.row_values(HEADER_ROW)
     cell_updates = []
-    for name, value in updates.items():
-        if value is None:
-            continue
-        if name not in header:
-            raise ValueError(f'Колонка "{name}" не найдена в шапке листа "{worksheet.title}"')
-        col_num = header.index(name) + 1
-        cell_updates.append({
-            "range": f"{_col_letter(col_num)}{row_num}",
-            "values": [[value]],
-        })
-    if cell_updates:
-        worksheet.batch_update(cell_updates)
+    for row_num, updates in updates_by_row.items():
+        for name, value in updates.items():
+            if value is None:
+                continue
+            if name not in header:
+                raise ValueError(f'Колонка "{name}" не найдена в шапке листа "{worksheet.title}"')
+            cell_updates.append({
+                "range": f"{_col_letter(header.index(name) + 1)}{row_num}",
+                "values": [[value]],
+            })
+    for i in range(0, len(cell_updates), chunk):
+        batch_update_retry(worksheet, cell_updates[i:i + chunk])
 
 
 def read_rows(worksheet):
