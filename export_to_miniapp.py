@@ -83,6 +83,7 @@ import etp_lots
 import etp_status
 import lot_metrics
 import main
+import vin_cache
 from nextjs_json import extract_combined_payload, find_json_value, resolve_text_ref
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets.readonly"]
@@ -305,7 +306,8 @@ def read_dtp():
     Справочник недоступен - None: выгрузка уходит без поля dtp, и сервер оставляет лотам прежние ДТП
     (db.import_lots), а не стирает их, как 21.10.2026."""
     try:
-        rows = read_sheet("vin_cache")
+        # справочник в базе сервера (config.VIN_STORE, с 04.11.2026) или лист vin_cache
+        rows = list(vin_cache.server_load().values()) if config.VIN_STORE == "server" else read_sheet("vin_cache")
     except Exception as e:
         automation.alert(f"Выгрузка в мини-апп: справочник vin_cache не прочитался ({e}) - ДТП новых машин "
                          f"не выгружены, у остальных на сервере остались прежние.")

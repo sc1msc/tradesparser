@@ -72,8 +72,8 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import (auth, backup, billing, db, docphotos, etp_collect, imgproxy, lots, notify, searches, site, status_refresh,
-               watchdog)
+from . import (auth, backup, billing, cars, db, docphotos, etp_collect, imgproxy, lots, notify, searches, site,
+               status_refresh, watchdog)
 
 FRONTEND_DIR = os.environ.get("HONESTLOT_FRONTEND_DIR") or os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "frontend"
@@ -290,6 +290,27 @@ def api_etp_lots(x_import_token: str = Header(default="")):
     """Лоты, собранные сервером с площадок (etp_collect.py) - ПК дописывает новые в лист lots в шаге 1."""
     _check_import_token(x_import_token)
     return {"lots": etp_collect.export()}
+
+
+@app.get("/api/cars")
+def api_cars(x_import_token: str = Header(default="")):
+    """Справочник по VIN (cars.py) - ПК читает его вместо листа vin_cache (config.VIN_STORE)."""
+    _check_import_token(x_import_token)
+    return {"cars": cars.all_cars()}
+
+
+class CarsPayload(BaseModel):
+    cars: dict[str, dict]
+
+
+@app.post("/api/cars")
+def api_cars_upsert(payload: CarsPayload, x_import_token: str = Header(default="")):
+    """Новые и изменённые строки справочника по VIN с ПК: пустые значения не затирают известные."""
+    _check_import_token(x_import_token)
+    if len(payload.cars) > cars.MAX_BATCH:
+        raise HTTPException(status_code=413, detail=f"не больше {cars.MAX_BATCH} VIN за запрос")
+    added, changed, skipped = cars.upsert(payload.cars, _now_iso())
+    return {"added": added, "changed": changed, "skipped": skipped}
 
 
 @app.get("/api/watchlist")

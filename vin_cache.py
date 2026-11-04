@@ -38,19 +38,34 @@ EXPIRED_LOT_DAYS после окончательного дедлайна (вм�
 Запись - пачкой (flush): квота Google - около 60 запросов записи в минуту,
 а запись в справочник по одной строке удвоила бы число запросов шагов 2 и 5.
 
+Где хранится (с 04.11.2026, шаг 1 переезда сбора в базу сервера - TODO.md): config.VIN_STORE.
+  "sheet"  - лист vin_cache, как раньше;
+  "server" - база сервера (miniapp/backend/app/cars.py, GET/POST /api/cars с ключом импорта): читаем
+             оттуда, пишем туда и, пока config.VIN_STORE_MIRROR_SHEET, копией в лист (неделя двойной
+             записи - на случай отката). Сервер не ответил при чтении - читаем лист (он полный, пока идёт
+             копия) и сообщаем. Не ответил при записи - flush бросает исключение, строки остаются в памяти
+             (_dirty) и пишутся следующей попыткой, как при сбое Google. Сбой одной только копии в лист
+             шаг не роняет.
+Интерфейс VinCache от места хранения не зависит - шаги 2, 4, 5, 7 не меняются.
+
 Разовый перенос уже купленного (при первом запуске):
   python vin_cache.py --backfill   (сначала печатает, что перенесёт)
+Перенос листа в базу сервера и сверка (перед переключением VIN_STORE на "server"):
+  python vin_cache.py --to-server  (переносит, потом сверяет каждую строку)
+  python vin_cache.py --check      (только сверка листа и сервера)
 """
 import datetime
 import sys
 import time
 
 import gspread
+import requests
 
 import config
 import sheets_writer
 
 SHEET_NAME = "vin_cache"
+SERVER_BATCH = 1000   # VIN за один POST /api/cars (сервер принимает до 5000)
 
 MILEAGE_FIELDS = [
     "mileage_probeg_status", "mileage_probeg_km", "mileage_probeg_date",
@@ -118,8 +133,40 @@ def _retry_quota(call, attempts=4):
             time.sleep(60)
 
 
+def _server():
+    url = (config.MINIAPP_API_URL or "").rstrip("/")
+    if not url or not config.MINIAPP_IMPORT_TOKEN:
+        raise RuntimeError("нет MINIAPP_API_URL / MINIAPP_IMPORT_TOKEN в local_secrets.py")
+    return url, {"X-Import-Token": config.MINIAPP_IMPORT_TOKEN}
+
+
+def server_load():
+    """Справочник из базы сервера: {vin: {поле: значение}}. Значения - строками, как их отдаёт лист
+    (get_all_values): весь код справочника рассчитан на строки."""
+    url, headers = _server()
+    resp = requests.get(f"{url}/api/cars", headers=headers, timeout=120)
+    resp.raise_for_status()
+    out = {}
+    for vin, rec in resp.json()["cars"].items():
+        vin = norm_vin(vin)
+        out[vin] = {"vin": vin, **{k: "" if v is None else str(v) for k, v in rec.items()}}
+    return out
+
+
+def server_save(recs):
+    """{vin: строка справочника} - в базу сервера, пачками. Ошибка - исключение (вызывающий повторит)."""
+    url, headers = _server()
+    items = list(recs.items())
+    for i in range(0, len(items), SERVER_BATCH):
+        resp = requests.post(f"{url}/api/cars", headers=headers, json={"cars": dict(items[i:i + SERVER_BATCH])},
+                             timeout=120)
+        resp.raise_for_status()
+
+
 class VinCache:
-    def __init__(self, spreadsheet):
+    def __init__(self, spreadsheet, store=None):
+        self.server = (store or config.VIN_STORE) == "server"
+        self.mirror = not self.server or config.VIN_STORE_MIRROR_SHEET
         try:
             self.ws = spreadsheet.worksheet(SHEET_NAME)
         except gspread.WorksheetNotFound:
@@ -143,6 +190,16 @@ class VinCache:
                 self.row_num[vin] = i
         self.next_row = len(values) + 1 if values else 2
         self._dirty = set()
+        if self.server:
+            try:
+                sheet_count = len(self.rows)
+                self.rows = server_load()
+                if sheet_count > len(self.rows) + 10:
+                    print(f"  справочник: в листе {sheet_count} VIN, на сервере {len(self.rows)}")
+            except Exception as e:
+                import automation
+                automation.alert(f"Справочник по VIN: сервер не ответил ({e}) - прочитан лист vin_cache (копия). "
+                                 f"Если повторяется - config.VIN_STORE = 'sheet'.")
 
     # ---------- чтение ----------
 
@@ -212,10 +269,24 @@ class VinCache:
                 self.flush()
 
     def flush(self):
-        """Пишет изменённые строки: одним batch_update на всё, новые строки -
-        в конец листа (лист расширяется при необходимости)."""
+        """Пишет изменённые строки: на сервер (VIN_STORE = "server") и/или в лист - одним batch_update
+        на всё, новые строки в конец листа (лист расширяется при необходимости)."""
         if not self._dirty:
             return 0
+        if self.server:
+            server_save({vin: self.rows[vin] for vin in self._dirty})  # ошибка - _dirty остаётся, повтор позже
+        if self.mirror:
+            try:
+                self._flush_sheet()
+            except Exception as e:
+                if not self.server:
+                    raise
+                print(f"  справочник: копия в лист vin_cache не записалась ({e}) - на сервере всё есть")
+        n = len(self._dirty)
+        self._dirty.clear()
+        return n
+
+    def _flush_sheet(self):
         data = []
         for vin in sorted(self._dirty):
             if vin not in self.row_num:
@@ -229,9 +300,6 @@ class VinCache:
         if need_rows > self.ws.row_count:
             _retry_quota(lambda: self.ws.add_rows(max(sheets_writer.ROWS_GROW_STEP, need_rows - self.ws.row_count)))
         _retry_quota(lambda: self.ws.batch_update(data))
-        n = len(self._dirty)
-        self._dirty.clear()
-        return n
 
     # ---------- подбор уже купленного ----------
 
@@ -254,7 +322,9 @@ class VinCache:
         for r in rows:
             vin = norm_vin(r.get("vin"))
             status = (r.get("autoru_status") or "").strip()
-            if not vin or status not in AUTORU_FINAL:
+            # только настоящий VIN: у лота без VIN срез передаёт ключ переноса "url:..."
+            # (build_lots_current_month._carry_key) - до 04.11.2026 он попадал сюда мусором
+            if len(vin) != 17 or status not in AUTORU_FINAL:
                 continue
             have = self.get(vin) or {}
             new_dt = _parse_dt(r.get("autoru_checked_at"))
@@ -296,8 +366,72 @@ def backfill():
     print(f"Готово: пробег {a} VIN, оценки Авто.ру {b} VIN. Всего в справочнике: {len(cache.rows)}.")
 
 
+def _spreadsheet():
+    from google.oauth2.service_account import Credentials
+    creds = Credentials.from_service_account_file(
+        config.SERVICE_ACCOUNT_FILE, scopes=["https://www.googleapis.com/auth/spreadsheets"])
+    return gspread.authorize(creds).open_by_key(config.SPREADSHEET_ID)
+
+
+def _same(a, b):
+    """Одно и то же значение в листе и на сервере: числа - по значению ("12,5" и "12.5"), остальное -
+    строкой без пробелов по краям."""
+    a, b = str(a or "").strip(), str(b or "").strip()
+    if a == b:
+        return True
+    na, nb = sheets_writer.to_number(a), sheets_writer.to_number(b)
+    return isinstance(na, (int, float)) and isinstance(nb, (int, float)) and abs(na - nb) < 1e-6
+
+
+def compare(sheet_rows, server_rows):
+    """-> (VIN только в листе, только на сервере, [(vin, поле, лист, сервер)] у общих). updated_at не
+    сравниваем: сервер ставит своё время изменения."""
+    sheet_rows = {v: r for v, r in sheet_rows.items() if len(v) == 17}  # старый мусор "URL:..." сервер не берёт
+    only_sheet = sorted(set(sheet_rows) - set(server_rows))
+    only_server = sorted(set(server_rows) - set(sheet_rows))
+    diffs = []
+    for vin in sorted(set(sheet_rows) & set(server_rows)):
+        a, b = sheet_rows[vin], server_rows[vin]
+        for f in HEADER:
+            if f in ("vin", "updated_at"):
+                continue
+            if not _same(a.get(f), b.get(f)):
+                diffs.append((vin, f, a.get(f), b.get(f)))
+    return only_sheet, only_server, diffs
+
+
+def check(sheet_rows=None):
+    """Сверка листа vin_cache и базы сервера. -> True, если совпадают."""
+    sheet_rows = sheet_rows if sheet_rows is not None else VinCache(_spreadsheet(), store="sheet").rows
+    server_rows = server_load()
+    only_sheet, only_server, diffs = compare(sheet_rows, server_rows)
+    print(f"Лист: {sum(len(v) == 17 for v in sheet_rows)} VIN, сервер: {len(server_rows)} VIN")
+    print(f"  только в листе: {len(only_sheet)} {only_sheet[:5]}")
+    print(f"  только на сервере: {len(only_server)} {only_server[:5]}")
+    print(f"  расходятся поля: {len(diffs)}")
+    for vin, f, a, b in diffs[:15]:
+        print(f"    {vin} {f}: лист {a!r}, сервер {b!r}")
+    return not (only_sheet or only_server or diffs)
+
+
+def to_server():
+    """Перенос листа vin_cache в базу сервера (повторный запуск безопасен: пустые значения не затирают
+    известные), потом сверка каждой строки."""
+    cache = VinCache(_spreadsheet(), store="sheet")
+    print(f"В листе {len(cache.rows)} VIN - переношу на сервер...")
+    server_save(cache.rows)
+    ok = check(cache.rows)
+    print("Совпадает - можно ставить config.VIN_STORE = 'server'." if ok else
+          "Есть расхождения - VIN_STORE не переключать, разобраться.")
+    return ok
+
+
 if __name__ == "__main__":
     if "--backfill" in sys.argv:
         backfill()
+    elif "--to-server" in sys.argv:
+        sys.exit(0 if to_server() else 1)
+    elif "--check" in sys.argv:
+        sys.exit(0 if check() else 1)
     else:
         print(__doc__)
