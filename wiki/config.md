@@ -75,7 +75,7 @@
 | `DIGEST_TEASER_COUNT` | 3 | лотов в посте |
 | `DIGEST_PHOTO_POOL_SIZE` | 7 | кандидатов с фото на выбор |
 | `DIGEST_FULL_COUNT` | 100 | лотов на странице Telegraph максимум |
-| `MINIAPP_DETAILS_REFRESH_DAYS` | 7 | раз во сколько дней перекачивать карточку лота для мини-аппа |
+| `MINIAPP_DETAILS_REFRESH_DAYS` | 7 | раз во сколько дней перекачивать карточку лота для мини-аппа (с 05.11.2026 — `collect_rules.DETAILS_REFRESH_DAYS`, то же у сервера) |
 
 ## Константы в коде
 
@@ -85,7 +85,7 @@
 | `lot_metrics.py` | `UNCERTAIN_ESTIMATE_PERCENT` | 90 | порог «оценка может быть неточной» |
 | `lot_metrics.py` | `MAX_PLAUSIBLE_MILEAGE_KM` | 1 000 000 | больше — пробег считается ошибкой |
 | `build_lot_selections.py` | `TOP_GAP_LIMIT`, `BUDGET_LIMIT`, `LUXURY_MIN_PRICE`, `MODEL_MAX_AGE_YEARS` | 50, 1 000 000, 5 000 000, 10 | параметры подборок |
-| `export_to_miniapp.py` | `GHOST_CONFIRM_HOURS` | 6 | интервал двух проверок лота-призрака |
+| `collect_rules.py` | `GHOST_CONFIRM_HOURS` | 6 | интервал двух проверок лота-призрака (ПК и сервер; до 05.11.2026 — в `export_to_miniapp.py`) |
 | `miniapp/backend/app/lots.py` | `FAVORITE_ARCHIVE_DAYS` | 60 | через сколько дней после срока закрытое избранное уходит в архив |
 | `miniapp/backend/app/lots.py` | `WATCH_DAYS`, `WATCH_RECHECK_HOURS` | 60, 20 | сколько дней и как часто перепроверять итоги избранного |
 | `miniapp/backend/app/auth.py` | `MAX_AGE_SECONDS` | 7 дней | срок жизни подписи Telegram |

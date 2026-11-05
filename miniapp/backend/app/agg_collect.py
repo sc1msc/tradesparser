@@ -17,7 +17,19 @@ etp_lots.Dedup - чтобы два сборщика находили одно и
      (parse_lot.lot_details) из ОДНОЙ страницы - на ПК выгрузка скачивает карточку второй раз. Лот, который
      уже пришёл с площадки, - строкой-повтором (как etp_duplicates.json на ПК). Лот, у которого приём заявок
      уже закончился, не заносится и запоминается в состоянии (expired), чтобы не читать его карточку каждый
-     проход (агрегатор неделями держит такие лоты в выдаче).
+     проход (агрегатор неделями держит такие лоты в выдаче);
+  3) подробности (refresh_details, с 05.11.2026 - то, что на ПК делает выгрузка export_to_miniapp.py): карточки
+     открытых лотов агрегатора перечитываются раз в collect_rules.DETAILS_REFRESH_DAYS (фото, график, статус,
+     описание; сначала самые старые, не больше REFRESH_PER_PASS за проход); страница без лота
+     (parse_lot.LotNotFound) - отметка проверки в подробностях, после двух проверок с разницей
+     GHOST_CONFIRM_HOURS лот - призрак (collect_rules.is_ghost; в ленту из source_lots он не пойдёт, как на ПК
+     не выгружается). Лоту с площадки без фото нужны фото того же лота у агрегатора (source_lots.borrowed_photos):
+     если у его повторов агрегатора фото нет, карточка самого свежего повтора перечитывается тоже раз в
+     DETAILS_REFRESH_DAYS (как export_to_miniapp.borrow_aggregator_photos).
+«Новых лотов нет» (как main.py на ПК): поиск отвечает, но новых листингов агрегатора (и повторов) нет
+collect_rules.NO_NEW_LOTS_ALERT_DAYS дней - агрегатор, похоже, перестал их публиковать (так было с 11.10.2026).
+Пока лента приходит с ПК, о том же пишет ПК - сервер только отмечает это в итогах прохода (no_new_days);
+сообщение администратору - когда лента строится из базы (HONESTLOT_FEED_SOURCE=db, шаг 5).
 Сбои: карточки не читаются подряд (collect_rules.CardFailures) - проход останавливается; агрегатор отказал
 (403/429 три раза подряд) - status_refresh ставит его на паузу BLOCK_HOURS для всех запросов сервера, и проход
 тоже останавливается. Сообщения администратору (как у status_refresh) - не чаще раза в ALERT_REPEAT_HOURS.
@@ -28,7 +40,8 @@ etp_lots.Dedup - чтобы два сборщика находили одно и
 Расписание - RUN_HOURS по Москве: после утренней проверки статусов (05:00, около 40 минут, тоже читает
 агрегатор) и до прогона на ПК в 07:00; днём - между проходами status_refresh. Включить поток:
 HONESTLOT_AGG_COLLECT=1 в .env (по умолчанию выключен). Один проход вручную, на сервере:
-  docker compose exec api python -m app.agg_collect [--pages N] [--extra-pages N]
+  docker compose exec api python -m app.agg_collect [--pages N] [--extra-pages N] [--refresh N]
+(--refresh 0 - без перечитывания подробностей.)
 """
 import collections
 import datetime
@@ -41,6 +54,7 @@ import urllib.error
 import bidding_schedule
 import collect_rules
 import etp_lots
+import etp_status
 import parse_lot
 import parse_search
 
@@ -51,12 +65,20 @@ RUN_HOURS = (6, 13, 19)
 FETCH_RETRY_PAUSES = (5, 15)  # сетевой сбой или 5xx - повтор; 403/429 не повторяем (пауза хоста, status_refresh)
 EXPIRED_KEEP_DAYS = 60
 ALERT_REPEAT_HOURS = 24
+# Подробностей за проход (сначала самые старые): открытых лотов агрегатора ~1000, раз в 7 дней - ~150 в сутки
+# на три прохода; 2 с паузы на карточку - до 10 минут. Первый проход после выкладки дочитает остальное за сутки.
+REFRESH_PER_PASS = 200
 
 _lock = threading.Lock()  # проход из потока и вручную не идут одновременно
 
 
 def enabled():
     return os.environ.get("HONESTLOT_AGG_COLLECT", "0") == "1"
+
+
+def feed_from_db():
+    """Лента строится из базы (шаг 5), а не из выгрузки ПК: тогда о «новых лотов нет» пишет сервер."""
+    return os.environ.get("HONESTLOT_FEED_SOURCE", "") == "db"
 
 
 def state_file():
@@ -105,6 +127,89 @@ def fetch_page(url, get=status_refresh.fetch, sleep=time.sleep):
         sleep(FETCH_RETRY_PAUSES[attempt])
 
 
+def read_details(url, get=status_refresh.fetch, sleep=time.sleep):
+    """Карточка лота агрегатора -> подробности (parse_lot.lot_details). Время чтения - по Москве без пояса, как
+    в кэше карточек ПК: часы контейнера - UTC. LotNotFound - страница без лота."""
+    details = parse_lot.lot_details(fetch_page(url, get, sleep))
+    details["fetched_at"] = _stamp()
+    return details
+
+
+def _agg_url(row):
+    return row["data"].get("url") or f"https://{etp_status.AGGREGATOR_HOST}/lot/{row['lot_id']}"
+
+
+def refresh_targets(now, rows=None):
+    """Чьи подробности перечитать: [(строка source_lots, "borrow" | "refresh")] - сначала повторы агрегатора для
+    фото лотам с площадок без фото, затем открытые лоты агрегатора, самые старые подробности первыми."""
+    naive = _naive(now)
+    rows = source_lots.all_rows() if rows is None else rows
+    dups, refresh, etp_without_photos = {}, [], []
+    for r in rows:
+        if r["dup_of"]:
+            if r["source"] == "aggregator":
+                dups.setdefault(r["dup_of"], []).append(r)
+            continue
+        data, details = r["data"], r["details"] or {}
+        if bidding_schedule.is_closed_status(details.get("status") or data.get("status")) or \
+                collect_rules.final_deadline_passed(data.get("applications_end"), data.get("bidding_periods"), naive):
+            continue  # торги закончились - подробности ленте не нужны
+        if r["source"] == "aggregator":
+            if collect_rules.details_due(r["details"], naive):
+                refresh.append(r)
+        elif not details.get("photos"):
+            etp_without_photos.append(r["lot_id"])
+    borrow = []
+    for etp_id in etp_without_photos:
+        same = dups.get(etp_id)
+        if not same or any((d["details"] or {}).get("photos") for d in same):
+            continue  # у агрегатора этого лота нет или фото уже есть
+        newest = max(same, key=lambda d: int(d["lot_id"]))
+        if collect_rules.details_due(newest["details"], naive):
+            borrow.append(newest)
+    refresh.sort(key=lambda r: (r["details"] or {}).get("fetched_at") or "")
+    return [(r, "borrow") for r in borrow] + [(r, "refresh") for r in refresh]
+
+
+def refresh_details(now, get=status_refresh.fetch, sleep=time.sleep, alert=print, limit=REFRESH_PER_PASS):
+    """Шаг 3 прохода: перечитать подробности (refresh_targets). -> Counter итогов: refreshed, borrowed (повтор
+    агрегатора дал фото лоту с площадки), not_found, fail, paused, left (не успели - в следующий проход)."""
+    st = collections.Counter()
+    targets = refresh_targets(now)
+    st["left"] = max(0, len(targets) - limit)
+    targets = targets[:limit]
+    cards = collect_rules.CardFailures("Сбор агрегатора на сервере, подробности лотов", alert)
+    for row, why in targets:
+        sleep(collect_rules.DELAY_BETWEEN_LOT_REQUESTS)
+        stamp = _stamp()
+        try:
+            details = read_details(_agg_url(row), get, sleep)
+        except parse_lot.LotNotFound:
+            cards.ok()  # агрегатор ответил - лота на странице нет
+            source_lots.set_details(row["lot_id"], collect_rules.note_not_found(row["details"], _naive(now)), stamp)
+            st["not_found"] += 1
+            continue
+        except status_refresh.HostPaused:
+            st["paused"] = 1
+            break
+        except Exception as e:  # noqa: BLE001 - сеть, 4xx/5xx, вёрстка: старые подробности остаются, повтор потом
+            st["fail"] += 1
+            if cards.fail(f"{type(e).__name__}: {e}"):
+                break
+            continue
+        cards.ok()
+        source_lots.set_details(row["lot_id"], details, stamp)
+        st["borrowed" if why == "borrow" and details.get("photos") else "refreshed"] += 1
+    cards.report(len(targets))
+    return st
+
+
+def no_new_days(now):
+    """Сколько полных дней нет новых листингов агрегатора (с повторами), None - неизвестно."""
+    newest = collect_rules._naive_dt(source_lots.newest_seen("aggregator"))
+    return None if newest is None else (_naive(now) - newest).days
+
+
 def merge_etp(now, stamp):
     """Шаг 1 прохода: лоты с площадок (etp_lots) -> source_lots. -> Counter итогов."""
     st = collections.Counter()
@@ -149,6 +254,7 @@ class _Pass:
         self.st = collections.Counter()
         self.new_ids = []
         self.paused = False
+        self.newest_on_site = None  # самый свежий номер лота в выдаче поиска - для «новых лотов нет»
 
     def add(self, stub):
         """Лот из выдачи поиска -> "added" / "dup" / "skip" / "stop" (карточки не читаются или агрегатор на паузе)."""
@@ -178,6 +284,7 @@ class _Pass:
             return "skip"
         try:
             details = parse_lot.lot_details(html)
+            details["fetched_at"] = stamp  # по Москве, как на ПК (часы контейнера - UTC)
         except Exception:  # noqa: BLE001 - строка лота есть, подробности дочитаются потом
             details = None
         row = collect_rules.new_lot_row(lot_data, stub, _naive(datetime.datetime.now(MSK)))
@@ -210,6 +317,9 @@ class _Pass:
                 if not first:
                     return 1, "первая страница поиска пустая", first
             for stub in result["lots"]:
+                if str(stub.get("lot_id") or "").isdigit() and (
+                        self.newest_on_site is None or int(stub["lot_id"]) > int(self.newest_on_site)):
+                    self.newest_on_site = stub["lot_id"]
                 if keep and not keep(stub):
                     continue
                 if self.add(stub) == "stop":
@@ -221,9 +331,10 @@ class _Pass:
 
 
 def run_pass(now=None, get=status_refresh.fetch, sleep=time.sleep, send=None, max_pages=None, extra_pages=None,
-             from_scratch=False):
+             from_scratch=False, refresh=None):
     """Один проход. -> сводка (dict) или None (не перенесён лист / идёт другой проход). get/sleep/send
-    подменяются в проверках; max_pages/extra_pages - меньше страниц поиска (проверка вручную)."""
+    подменяются в проверках; max_pages/extra_pages - меньше страниц поиска, refresh - подробностей (0 - без них;
+    проверка вручную)."""
     if not from_scratch and not source_lots.counts().get("sheet"):
         print("[сбор агрегатора] в source_lots нет строк с ПК - сначала перенос листа lots: python source_sync.py "
               "--to-server (без него сервер прочитал бы карточки всех лотов поиска как новых)", flush=True)
@@ -232,12 +343,13 @@ def run_pass(now=None, get=status_refresh.fetch, sleep=time.sleep, send=None, ma
         print("[сбор агрегатора] проход уже идёт", flush=True)
         return None
     try:
-        return _run(now or datetime.datetime.now(MSK), get, sleep, send, max_pages, extra_pages)
+        return _run(now or datetime.datetime.now(MSK), get, sleep, send, max_pages, extra_pages,
+                    REFRESH_PER_PASS if refresh is None else refresh)
     finally:
         _lock.release()
 
 
-def _run(now, get, sleep, send, max_pages, extra_pages):
+def _run(now, get, sleep, send, max_pages, extra_pages, refresh):
     started = time.monotonic()
     state = load_state()
     state.setdefault("first_pass_at", now.isoformat(timespec="seconds"))
@@ -260,18 +372,32 @@ def _run(now, get, sleep, send, max_pages, extra_pages):
         if extra[1]:
             alert(f"поиск машин без категории не дочитан ({extra[1]}); новые лоты - в следующий проход.", "search")
     p.cards.report()
+    stale = None
+    if not error and first and not p.st["new"] and not p.st["dup"]:
+        stale = no_new_days(now)  # поиск ответил, а нового нет: давно ли
+        if stale is not None and stale >= collect_rules.NO_NEW_LOTS_ALERT_DAYS and feed_from_db():
+            alert(f"новых лотов агрегатора нет {stale} дн. Поиск отвечает, но всё в нём уже известно (самый свежий "
+                  f"лот на сайте - {p.newest_on_site}). Похоже, агрегатор перестал публиковать новые лоты.", "no_new")
+    details = collections.Counter()
+    if refresh and not p.paused and not p.cards.stopped:
+        details = refresh_details(now, get, sleep, alert, refresh)
+        p.paused = p.paused or bool(details["paused"])
     if p.paused:
         alert("агрегатор не пускает сервер (403/429), запросы к нему на паузе "
               f"{status_refresh.BLOCK_HOURS} ч - заодно стоит и проверка статусов на агрегаторе. Новые лоты пока "
               "только с ПК.", "paused")
     stats = {"at": now.isoformat(timespec="seconds"), "minutes": round((time.monotonic() - started) / 60, 1),
              "etp": dict(etp), "pages": pages, "extra_pages": extra[0], "first_page_lots": first,
-             "error": error or extra[1], "paused": p.paused, **dict(p.st), "new_ids": p.new_ids[:200]}
+             "error": error or extra[1], "paused": p.paused, **dict(p.st), "new_ids": p.new_ids[:200],
+             "details": dict(details), "no_new_days": stale}
     state["last_pass"] = stats
     save_state(state)
     print(f"[сбор агрегатора] проход {now:%d.%m %H:%M}: с площадок новых {etp['new']}, повторов {etp['dup']}; "
           f"агрегатор - страниц {pages}+{extra[0]}, новых {p.st['new']}, повторов лотов с площадок {p.st['dup']}, "
-          f"с прошедшим сроком {p.st['expired']}, сбоев карточек {p.st['card_fail']}"
+          f"с прошедшим сроком {p.st['expired']}, сбоев карточек {p.st['card_fail']}; подробности - перечитано "
+          f"{details['refreshed']}, фото лотам с площадок {details['borrowed']}, лота нет на странице "
+          f"{details['not_found']}, сбоев {details['fail']}, осталось {details['left']}"
+          + (f"; новых лотов нет {stale} дн." if stale else "")
           + (f", ошибка: {stats['error']}" if stats["error"] else "") + f" ({stats['minutes']} мин)", flush=True)
     return stats
 
@@ -307,4 +433,5 @@ if __name__ == "__main__":
     def _arg(name):
         return int(sys.argv[sys.argv.index(name) + 1]) if name in sys.argv else None
 
-    print(run_pass(max_pages=_arg("--pages"), extra_pages=_arg("--extra-pages"), from_scratch="--from-scratch" in sys.argv))
+    print(run_pass(max_pages=_arg("--pages"), extra_pages=_arg("--extra-pages"), from_scratch="--from-scratch" in sys.argv,
+                   refresh=_arg("--refresh")))

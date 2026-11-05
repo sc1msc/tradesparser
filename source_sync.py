@@ -153,7 +153,8 @@ def check(grace_hours=8, max_diff=None):
     if last:
         print(f"  последний проход {last.get('at')}: новых {last.get('new', 0)}, повторов {last.get('dup', 0)}, "
               f"с прошедшим сроком {last.get('expired', 0)}, страниц {last.get('pages')}+{last.get('extra_pages')}, "
-              f"с площадок {last.get('etp')}, {last.get('minutes')} мин"
+              f"с площадок {last.get('etp')}, подробности {last.get('details')}, {last.get('minutes')} мин"
+              + (f", новых лотов нет {last['no_new_days']} дн." if last.get("no_new_days") else "")
               + (f", ошибка: {last['error']}" if last.get("error") else ""))
     t0 = _ts(collect.get("first_pass_at"))
     if not t0:
@@ -216,10 +217,28 @@ def check(grace_hours=8, max_diff=None):
             print(f"  {f}: расходится у {len(ids)}, например {', '.join(sorted(ids)[:5])}")
     if not any(mismatch.values()):
         print("  поля и подробности совпадают у всех")
+    _check_details(server, pc, cache)
     print(f"\nРасхождение по составу: {len(only_pc) + len(only_srv)} из {base} ({diff:.1f}%)")
     if max_diff is not None and diff > max_diff:
         return 1
     return 0
+
+
+def _check_details(server, pc, cache):
+    """Подробности у всех лотов листа, которые знает и сервер (с 05.11.2026 сервер перечитывает их сам):
+    призраки и фото агрегатора лотам с площадок без фото - как у выгрузки ПК."""
+    both = [i for i in pc if i in server and not server[i].get("dup_of")]
+    pc_ghosts = {i for i in both if export_to_miniapp.is_ghost(cache.get(i))}
+    srv_ghosts = {i for i in both if (server[i].get("details") or {}).get("ghost")}
+    print(f"\nПризраки (лот пропал с агрегатора): на ПК {len(pc_ghosts)}, на сервере {len(srv_ghosts)}"
+          + (f"; только на ПК: {', '.join(sorted(pc_ghosts - srv_ghosts)[:8])}" if pc_ghosts - srv_ghosts else "")
+          + (f"; только на сервере: {', '.join(sorted(srv_ghosts - pc_ghosts)[:8])}" if srv_ghosts - pc_ghosts else ""))
+    etp = [i for i in both if server[i].get("source") == "etp"]
+    pc_borrowed = {i for i in etp if (cache.get(i) or {}).get("photos_from") == "aggregator"}
+    srv_borrowed = {i for i in etp if (server[i].get("details") or {}).get("photos_from") == "aggregator"}
+    print(f"Фото агрегатора лотам с площадок без фото: на ПК {len(pc_borrowed)}, на сервере {len(srv_borrowed)}"
+          + (f"; только на ПК {len(pc_borrowed - srv_borrowed)}, например "
+             f"{', '.join(sorted(pc_borrowed - srv_borrowed)[:5])}" if pc_borrowed - srv_borrowed else ""))
 
 
 def _desc_key(text):

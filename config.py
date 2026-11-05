@@ -186,5 +186,6 @@ DIGEST_FULL_COUNT = 100   # сколько лотов максимум поло�
 
 # --- Мини-апп honestlot (export_to_miniapp.py) ---
 # Карточку лота на сайте торгов (все фото, график периодов публичного
-# предложения, статус) перекачиваем, если кэш старше стольких дней.
-MINIAPP_DETAILS_REFRESH_DAYS = 7
+# предложения, статус) перекачиваем, если кэш старше стольких дней. С 05.11.2026 -
+# collect_rules.DETAILS_REFRESH_DAYS (то же правило у сервера, agg_collect.py).
+from collect_rules import DETAILS_REFRESH_DAYS as MINIAPP_DETAILS_REFRESH_DAYS  # noqa: E402

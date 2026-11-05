@@ -19,13 +19,20 @@ r"""
              площадки, - как etp_duplicates.json на ПК, - или лот с площадки, уже известный от
              агрегатора). Повторы хранятся, чтобы не читать их карточки каждый проход.
 Строки не удаляются: лот, у которого кончился приём заявок, остаётся - по нему потом цена продажи (TODO).
+Подробности лотов агрегатора сервер перечитывает сам (agg_collect.refresh_details, как выгрузка на ПК): раз в
+collect_rules.DETAILS_REFRESH_DAYS, лот-призрак (collect_rules.is_ghost) - с отметками проверок в details.
+Фото агрегатора лоту с площадки без фото (borrowed_photos) - из подробностей его строки-повтора у агрегатора:
+подробности самого лота с площадки каждый проход заново берутся из etp_lots, туда их не кладём.
   POST /api/source-lots  (ключ импорта) - перенос с ПК: {"lots": [{lot_id, source, data, details?,
                          dup_of?}]}. Строку, которую уже нашёл сервер, перенос не трогает; строку,
                          перенесённую раньше, заменяет (в листе статус и цена свежее).
   GET  /api/source-lots  (ключ импорта) - сводка строк для сверки с листом (source_sync.py --check).
 """
+import datetime
 import hashlib
 import json
+
+import collect_rules
 
 from . import db
 
@@ -100,6 +107,41 @@ def records(source=None):
     return out
 
 
+def all_rows():
+    """Все строки и повторы: [{lot_id, source, found_by, dup_of, data, details, first_seen_at}] (data, details -
+    разобранный JSON, details - None, если подробностей нет)."""
+    out = []
+    for r in conn().execute("SELECT lot_id, source, found_by, dup_of, data, details, first_seen_at FROM source_lots"):
+        out.append({"lot_id": r["lot_id"], "source": r["source"], "found_by": r["found_by"], "dup_of": r["dup_of"],
+                    "data": json.loads(r["data"]), "details": json.loads(r["details"]) if r["details"] else None,
+                    "first_seen_at": r["first_seen_at"]})
+    return out
+
+
+def borrowed_photos(rows=None):
+    """Лоты с площадок без своих фото -> фото того же лота у агрегатора: {номер лота с площадки: (номер лота
+    агрегатора, [фото])}. Берётся самый свежий повтор агрегатора с фото (на ПК - export_to_miniapp.
+    borrow_aggregator_photos: самый свежий повтор). Фото агрегатора - с его водяным знаком, но лучше, чем «Нет
+    фото» (приоритет владельца)."""
+    rows = all_rows() if rows is None else rows
+    agg = {}
+    for r in rows:
+        photos = (r["details"] or {}).get("photos")
+        if r["source"] == "aggregator" and r["dup_of"] and photos:
+            have = agg.get(r["dup_of"])
+            if have is None or int(r["lot_id"]) > int(have[0]):
+                agg[r["dup_of"]] = (r["lot_id"], photos)
+    return {r["lot_id"]: agg[r["lot_id"]] for r in rows
+            if r["source"] == "etp" and not r["dup_of"] and r["lot_id"] in agg
+            and not (r["details"] or {}).get("photos")}
+
+
+def newest_seen(source):
+    """Когда занесён самый свежий листинг источника (с повторами) - ISO по Москве без пояса или None."""
+    r = conn().execute("SELECT MAX(first_seen_at) FROM source_lots WHERE source = ?", (source,)).fetchone()
+    return r[0] if r else None
+
+
 def insert(lot_id, source, found_by, data, now_iso, details=None, dup_of=None):
     """Новый листинг (уже известный не трогается). -> записан ли."""
     data = _clean(data)
@@ -171,18 +213,29 @@ def _text_key(text):
 
 def summary():
     """Для сверки с листом (GET /api/source-lots): по строке - номер, откуда, когда, ключевые поля и сколько
-    подробностей (фото, периоды графика)."""
+    подробностей (фото - с фото агрегатора у лотов с площадок без своих, как в кэше карточек ПК; периоды
+    графика; призрак)."""
+    rows = sorted(all_rows(), key=lambda r: r["first_seen_at"] or "")
+    borrowed = borrowed_photos(rows)
     out = []
-    for r in conn().execute("SELECT * FROM source_lots ORDER BY first_seen_at"):
-        data = json.loads(r["data"])
-        details = json.loads(r["details"]) if r["details"] else None
+    for r in rows:
+        data, details = r["data"], r["details"]
         item = {"lot_id": r["lot_id"], "source": r["source"], "found_by": r["found_by"], "dup_of": r["dup_of"],
-                "first_seen_at": r["first_seen_at"], "updated_at": r["updated_at"],
-                "description_key": _text_key(data.get("description"))}
+                "first_seen_at": r["first_seen_at"], "description_key": _text_key(data.get("description"))}
         item.update({k: data.get(k) for k in SUMMARY_FIELDS if data.get(k) not in (None, "")})
         if details is not None:
-            item["details"] = {"photos": len(details.get("photos") or []), "periods": len(details.get("periods") or []),
+            photos = details.get("photos") or (borrowed.get(r["lot_id"]) or (None, []))[1]
+            item["details"] = {"photos": len(photos), "periods": len(details.get("periods") or []),
                                "trade_form": details.get("trade_form"), "fetched_at": details.get("fetched_at"),
                                "etp_url": details.get("etp_url")}
+            if r["lot_id"] in borrowed:
+                item["details"]["photos_from"] = "aggregator"
+            if collect_rules.is_ghost(details, _now_naive()):
+                item["details"]["ghost"] = True
         out.append(item)
     return out
+
+
+def _now_naive():
+    """Сейчас по Москве без пояса - как время в подробностях (collect_rules)."""
+    return datetime.datetime.now(collect_rules.MSK).replace(tzinfo=None)

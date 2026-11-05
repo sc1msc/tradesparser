@@ -50,7 +50,9 @@ BACKUP_KEEP последних. Сервер и сам делает копию �
 заголовком "Торги России" - как страница несуществующего лота. Если так
 было при двух проверках с разницей не меньше GHOST_CONFIRM_HOURS часов,
 лот в мини-апп больше не выгружается (сервер скроет его из ленты). Две
-проверки - чтобы кратковременный сбой сайта не скрыл живые лоты.
+проверки - чтобы кратковременный сбой сайта не скрыл живые лоты. Правила
+(когда перечитывать карточку, кто призрак) с 05.11.2026 - в collect_rules.py:
+сервер, собирающий лоты агрегатора сам (agg_collect.py), решает так же.
 
 Если в local_secrets.py не заданы MINIAPP_API_URL / MINIAPP_IMPORT_TOKEN -
 шаг ничего не делает (пайплайн работает как раньше). Если сервер
@@ -78,6 +80,7 @@ from google.oauth2.service_account import Credentials
 
 import automation
 import bidding_schedule
+import collect_rules
 import config
 import etp_lots
 import etp_status
@@ -91,7 +94,7 @@ SOURCE_SHEET = "lots_current_month"
 DETAILS_CACHE_FILE = "miniapp_details_cache.json"
 DAMAGE_CACHE_FILE = "damage_check_cache.json"  # вердикты проверки фото (check_damage_photos.py)
 PREVIEW_FILE = "miniapp_export_preview.json"
-GHOST_CONFIRM_HOURS = 6
+GHOST_CONFIRM_HOURS = collect_rules.GHOST_CONFIRM_HOURS
 BACKUP_DIR = "miniapp_backups"
 BACKUP_KEEP = 7
 
@@ -145,19 +148,8 @@ def lot_id_of(row):
     return etp_lots.listing_id_from_url(row.get("url"))
 
 
-def _hours_since(value):
-    try:
-        return (datetime.datetime.now() - datetime.datetime.fromisoformat(value)).total_seconds() / 3600
-    except (TypeError, ValueError):
-        return None
-
-
-def is_ghost(entry):
-    """Лот подтверждённо пропал с сайта: две проверки с разницей >= GHOST_CONFIRM_HOURS."""
-    if not entry or entry.get("not_found_checks", 0) < 2:
-        return False
-    since = _hours_since(entry.get("not_found_since"))
-    return since is not None and since >= GHOST_CONFIRM_HOURS
+_hours_since = collect_rules.hours_since
+is_ghost = collect_rules.is_ghost  # лот подтверждённо пропал с сайта (см. «Лоты-призраки» выше)
 
 
 def borrow_aggregator_photos(rows, cache, session):
@@ -197,21 +189,7 @@ def borrow_aggregator_photos(rows, cache, session):
 def _needs_refresh(entry, lot_id=None):
     if etp_lots.is_etp_lot_id(lot_id):
         return False  # лот с площадки: кэш заполняет main.pull_etp_lots, у агрегатора карточки нет
-    if entry and entry.get("not_found_checks"):
-        # подозрение на призрак - перепроверяем, но не чаще чем через GHOST_CONFIRM_HOURS
-        if is_ghost(entry):
-            return False
-        last = _hours_since(entry.get("not_found_checked_at"))
-        return last is None or last >= GHOST_CONFIRM_HOURS
-    if not entry or entry.get("error"):
-        return True
-    if "efrsb_url" not in entry and not entry.get("etp_url"):
-        return True  # лот «вне ЭТП», скачанный до 17.10.2026: нужна ссылка на ЕФРСБ для кнопки
-    try:
-        fetched = datetime.datetime.fromisoformat(entry["fetched_at"])
-    except (KeyError, ValueError):
-        return True
-    return datetime.datetime.now() - fetched > datetime.timedelta(days=config.MINIAPP_DETAILS_REFRESH_DAYS)
+    return collect_rules.details_due(entry)
 
 
 # Обрыв соединения с Google посреди прогона (21.10.2026 так не прочитался vin_cache, и выгрузка ушла
@@ -533,12 +511,7 @@ def run(dry_run=False, force=False):
             print(f"  [{i}/{len(todo)}] {lot_id}: фото {len(d['photos'])}, периодов {len(d['periods'])}")
         except LotNotFound:
             cards.ok()  # сайт ответил - лота на нём нет
-            entry = dict(cache.get(lot_id) or {})
-            now_iso = datetime.datetime.now().isoformat(timespec="seconds")
-            entry["not_found_checks"] = entry.get("not_found_checks", 0) + 1
-            entry.setdefault("not_found_since", now_iso)
-            entry["not_found_checked_at"] = now_iso
-            cache[lot_id] = entry
+            cache[lot_id] = entry = collect_rules.note_not_found(cache.get(lot_id))
             print(f"  [{i}/{len(todo)}] {lot_id}: лота нет на сайте (проверка {entry['not_found_checks']})")
         except Exception as e:  # сеть/вёрстка - лот всё равно выгрузим, с данными из таблицы
             cache[lot_id] = {**(cache.get(lot_id) or {}), "error": str(e)[:200]}
