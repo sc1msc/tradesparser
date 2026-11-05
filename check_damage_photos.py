@@ -63,7 +63,6 @@ DETAILS_CACHE_FILE = "miniapp_details_cache.json"
 DAMAGE_CACHE_FILE = "damage_check_cache.json"
 REPORT_FILE = "damage_check_report.html"
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets.readonly"]
-LOT_ID_RE = re.compile(r"/lot/(\d+)")
 PHOTO_MAX_SIDE = 1024
 # Для оценки стоимости до запуска: картинка 1024x768 - около 1050 токенов,
 # инструкция - около 900, ответ с размышлением на effort=low - до ~800.
@@ -161,8 +160,7 @@ def candidates(rows, details, min_gap):
         # ссылки - у лотов агрегатора /lot/<номер>, у лотов с площадок - адрес на площадке (etp_lots)
         lot_id = str(r.get("lot_id") or "").strip()
         if not lot_id.isdigit():
-            m = LOT_ID_RE.search(r.get("url") or "")
-            lot_id = m.group(1) if m else etp_lots.lot_id_from_url(r.get("url"))
+            lot_id = etp_lots.listing_id_from_url(r.get("url"))
         if not lot_id:
             continue
         gap = lot_metrics.gap_percent(_num(r.get("price_current")), _num(r.get("autoru_price_low")),

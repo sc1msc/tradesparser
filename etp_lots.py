@@ -2255,6 +2255,23 @@ def lot_id_from_url(url):
     return c.lot_id_from_url(url) if c else None
 
 
+AGGREGATOR_LOT_RE = re.compile(r"/lot/(\d+)")
+
+
+def listing_id_from_url(url):
+    """Номер лота по ссылке строки листа: лот с площадки - по адресу на площадке (lot_id_from_url), лот
+    агрегатора - /lot/<номер>, и только на адресе агрегатора. Раньше /lot/<номер> искали в любой ссылке, и
+    лоты Альфалота (ecosystem.alfalot.ru/showcase/lot/99930) 05.11.2026 ушли в мини-апп под номерами
+    «99930» как лоты агрегатора - 79 лотов без фото и описания, проверка статуса читала не ту страницу."""
+    etp = lot_id_from_url(url)
+    if etp:
+        return etp
+    if etp_status.host(url) == etp_status.AGGREGATOR_HOST:
+        m = AGGREGATOR_LOT_RE.search(url or "")
+        return m.group(1) if m else None
+    return None
+
+
 # Поля строки листа lots, которые ПК пишет из лота с площадки (main.pull_etp_lots).
 SHEET_FIELDS = ("lot_id", "url", "title", "status", "vin", "plate", "mileage_km", "price_start", "price_current",
                 "currency", "region", "trade_kind", "platform", "applications_start", "applications_end",

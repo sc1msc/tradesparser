@@ -39,12 +39,7 @@ def _lot_id(row):
     lot_id = str(row.get("lot_id") or "").strip()
     if lot_id.isdigit():
         return lot_id
-    url = row.get("url") or ""
-    if "/lot/" in url:
-        tail = url.split("/lot/", 1)[1].split("/")[0].split("?")[0]
-        if tail.isdigit():
-            return tail
-    return etp_lots.lot_id_from_url(url)
+    return etp_lots.listing_id_from_url(row.get("url"))
 
 
 def pc_feed(csv_path):

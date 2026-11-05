@@ -91,7 +91,6 @@ SOURCE_SHEET = "lots_current_month"
 DETAILS_CACHE_FILE = "miniapp_details_cache.json"
 DAMAGE_CACHE_FILE = "damage_check_cache.json"  # вердикты проверки фото (check_damage_photos.py)
 PREVIEW_FILE = "miniapp_export_preview.json"
-LOT_ID_RE = re.compile(r"/lot/(\d+)")
 IMAGE_EXTS = {"jpg", "jpeg", "png", "webp"}
 GHOST_CONFIRM_HOURS = 6
 GENERIC_TITLE = "Торги России"  # заголовок страницы, когда лота на сайте нет
@@ -187,8 +186,7 @@ def lot_id_of(row):
     lot_id = str(row.get("lot_id") or "").strip()
     if lot_id.isdigit():
         return lot_id
-    m = LOT_ID_RE.search(row.get("url") or "")
-    return m.group(1) if m else etp_lots.lot_id_from_url(row.get("url"))
+    return etp_lots.listing_id_from_url(row.get("url"))
 
 
 def _hours_since(value):
