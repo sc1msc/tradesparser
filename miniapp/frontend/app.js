@@ -718,7 +718,8 @@ async function ensureTelegram() {
     allowed = (await askWriteAccess("Уведомления в Telegram",
       "Чтобы присылать новые лоты по вашим поискам, боту HonestLot нужно разрешение писать вам.")) === "ok";
   }
-  try { await setNotify({ tg: allowed }); } catch { /* попробуем при следующем сохранении */ }
+  // «Не разрешил» - не то же самое, что «выключил»: сервер выключает уведомления только переключателем
+  if (allowed) try { await setNotify({ tg: true }); } catch { /* попробуем при следующем сохранении */ }
   return allowed;
 }
 

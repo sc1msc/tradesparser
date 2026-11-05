@@ -22,19 +22,82 @@ r"""
   - самые просматриваемые лоты;
   - "Поделиться": сколько раз нажимали и кто привёл новых пользователей
     (users.referred_by; пришедшие по ссылке на лот - источник "share").
+С 06.11.2026 - удержание и связь с пользователем (users_summary, она же - строка еженедельной сводки с ПК через
+GET /api/stats/users): по неделям прихода - сколько пришло и сколько вернулось в другой день, по источникам - то
+же (так видно, какой канал привлечения приводит людей, которые остаются: метка ?startapp=... на каждый канал), и
+чем мы можем вернуть человека - кому бот может писать (notify.reach_counts), у кого сохранённые поиски и избранное.
 Только чтение, в базу ничего не пишет.
 """
 import datetime
 import sqlite3
 import sys
 
-from . import db, lots
+from . import db, lots, notify
 
 DAYS = 14
 
 
 def _q(c, sql, args=()):
     return c.execute(sql, args).fetchall()
+
+
+def users_summary(c=None, today=None, weeks=6):
+    """Удержание и связь с пользователями: {"users", "new_7d", "active_7d", "weeks": [...], "sources": [...],
+    "reach": {...}, "searches", "favorites"}. «Вернулся» - открывал мини-апп в другой день, чем пришёл."""
+    own = c is None
+    if own:
+        c = sqlite3.connect(db.db_path())
+        c.row_factory = sqlite3.Row
+    msk = datetime.timezone(datetime.timedelta(hours=3))
+    today = today or datetime.datetime.now(msk).date()
+    users = _q(c, "SELECT telegram_id, substr(created_at, 1, 10) d, COALESCE(source, 'без метки') s FROM users")
+    days = {}
+    for r in _q(c, "SELECT DISTINCT telegram_id, substr(created_at, 1, 10) d FROM events WHERE type IN ('open', 'lot_view')"):
+        days.setdefault(r["telegram_id"], set()).add(r["d"])
+    back = {u["telegram_id"]: any(d > u["d"] for d in days.get(u["telegram_id"], ())) for u in users}
+    week_ago = (today - datetime.timedelta(days=6)).isoformat()
+    out = {"users": len(users), "new_7d": sum(1 for u in users if u["d"] >= week_ago),
+           "active_7d": sum(1 for ds in days.values() if any(d >= week_ago for d in ds)), "weeks": [], "sources": []}
+    monday = today - datetime.timedelta(days=today.weekday())
+    for i in range(weeks - 1, -1, -1):
+        start = monday - datetime.timedelta(weeks=i)
+        end = start + datetime.timedelta(days=7)
+        came = [u for u in users if start.isoformat() <= u["d"] < end.isoformat()]
+        out["weeks"].append({"week": start.isoformat(), "came": len(came), "back": sum(back[u["telegram_id"]] for u in came)})
+    by_src = {}
+    for u in users:
+        s = by_src.setdefault(u["s"], {"source": u["s"], "came": 0, "back": 0})
+        s["came"] += 1
+        s["back"] += back[u["telegram_id"]]
+    out["sources"] = sorted(by_src.values(), key=lambda s: -s["came"])
+    try:
+        out["reach"] = notify.reach_counts()
+    except Exception:  # noqa: BLE001 - база без уведомлений
+        out["reach"] = None
+    out["searches"] = _q(c, "SELECT COUNT(DISTINCT telegram_id) n FROM saved_searches")[0]["n"] if _has(c, "saved_searches") else 0
+    out["favorites"] = _q(c, "SELECT COUNT(DISTINCT telegram_id) n FROM favorites")[0]["n"]
+    if own:
+        c.close()
+    return out
+
+
+def _has(c, table):
+    return bool(_q(c, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)))
+
+
+def print_users_summary(s):
+    print("\nУдержание по неделям прихода (вернулся - открывал в другой день):")
+    for w in s["weeks"]:
+        pct = f"{w['back'] * 100 // w['came']}%" if w["came"] else "-"
+        print(f"  неделя с {w['week']}: пришли {w['came']:>4}, вернулись {w['back']:>4} ({pct})")
+    print("По источникам (за всё время): пришли / вернулись")
+    for src in s["sources"][:12]:
+        print(f"  {src['source']:<30} {src['came']:>5} {src['back']:>5} ({src['back'] * 100 // max(1, src['came'])}%)")
+    r = s.get("reach")
+    if r:
+        print(f"Связь: бот может писать {r['can_write']} из {r['users']} (бота не запускали {r['no']}, неизвестно "
+              f"{r['unknown']}), уведомления в Telegram включены у {r['tg_on']}; сохранённые поиски у {s['searches']}, "
+              f"избранное у {s['favorites']}")
 
 
 def run():
@@ -58,6 +121,7 @@ def run():
         return _q(c, "SELECT COUNT(DISTINCT telegram_id) n FROM events WHERE type = 'open' AND created_at >= ?",
                   (start,))[0]["n"]
     print(f"\nАктивных (открывали мини-апп): сегодня {active(1)}, за 7 дней {active(7)}, за 30 дней {active(30)}")
+    print_users_summary(users_summary(c, today))
 
     old = _q(c, "SELECT telegram_id, substr(created_at, 1, 10) d FROM users WHERE created_at < ?",
              ((today - datetime.timedelta(days=7)).isoformat(),))

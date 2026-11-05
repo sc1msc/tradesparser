@@ -31,6 +31,7 @@ API мини-аппа honestlot (FastAPI) + раздача статики фро
   GET    /img?u=<адрес>          - фото площадки, которая не пускает зарубежные адреса (МЭТС), через
                                    наш сервер (imgproxy.py); только разрешённые адреса
   GET    /api/stats/photos       - (ключ импорта) сколько лотов ленты с какими фото (сводка с ПК)
+  GET    /api/stats/users        - (ключ импорта) удержание и кому бот может писать (сводка с ПК, с 06.11.2026)
   GET    /api/etp-lots           - (ключ импорта) лоты, которые сервер сам собрал с площадок
                                    (etp_collect.py) - ПК дописывает новые в лист lots
   GET    /api/cars, POST /api/cars - (ключ импорта) справочник по VIN (cars.py) - ПК читает и пишет его
@@ -78,7 +79,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import (agg_collect, auth, backup, billing, cars, db, docphotos, etp_collect, imgproxy, lots, notify,
-               org_requests, searches, site, source_lots, status_refresh, watchdog)
+               org_requests, searches, site, source_lots, stats, status_refresh, watchdog)
 
 FRONTEND_DIR = os.environ.get("HONESTLOT_FRONTEND_DIR") or os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "frontend"
@@ -590,6 +591,13 @@ def api_photo_stats(x_import_token: str = Header(default="")):
     """Сколько лотов ленты с какими фото (lots.photo_sources) - для еженедельной сводки с ПК."""
     _check_import_token(x_import_token)
     return lots.photo_sources()
+
+
+@app.get("/api/stats/users")
+def api_users_stats(x_import_token: str = Header(default="")):
+    """Удержание и связь с пользователями (stats.users_summary) - для еженедельной сводки с ПК."""
+    _check_import_token(x_import_token)
+    return stats.users_summary()
 
 
 @app.get("/api/backup")

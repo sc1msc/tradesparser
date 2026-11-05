@@ -298,6 +298,8 @@ def send_all(camp, call=telegram.call, sleep=time.sleep, upload=telegram.upload)
             else:
                 status = "failed"
         _log(camp, tid, status, _iso(lots.now_msk()), gift_until, detail)
+        if status in ("sent", "blocked"):
+            notify.note_reach(tid, status == "sent", _iso(lots.now_msk()))  # кому бот может писать (notify.py)
         stats[status] = stats.get(status, 0) + 1
         if stopped:
             break

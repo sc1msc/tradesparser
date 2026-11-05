@@ -51,6 +51,15 @@ r"""
 Выключенный самим человеком Telegram (tg = 0) это не включает. События, созданные, пока бот был
 заблокирован, остаются без канала: после разблокировки не придёт пачка старого.
 
+Может ли бот писать (с 06.11.2026; до этого уведомления в Telegram включались только переключателем во
+вкладке «Поиски», и у 130 человек, которым бот мог писать, они были выключены - 05.11 таких флагов было 4).
+Знание «бот может писать» - tg_can_write: 1 - Telegram сказал при открытии мини-аппа (allows_write_to_pm в
+подписанном initData), сообщение бота дошло (рассылка, уведомление) или проверка getChat ответила; 0 - Telegram
+ответил «chat not found» / 403. Проверка getChat (check_reach) ничего не показывает человеку: поток делает её
+раз в REACH_RECHECK_DAYS для тех, про кого неизвестно или кто бота не запускал (вдруг запустил), и вручную -
+python -m app.notify reach. Уведомления в Telegram включены, если бот может писать и человек сам их не выключал
+(tg_off_at - выключил переключателем); tg = 1 - включил сам или разрешил в окне Telegram.
+
 Разрешение писать. Бот может написать человеку первым, только если тот запускал бота или разрешил это
 в мини-аппе (requestWriteAccess). Кто пришёл по прямой ссылке t.me/<бот>?startapp=... (подарок автора
 курса, «Поделиться», метка источника), бота мог не запускать ни разу - ему не дойдут ни уведомления, ни
@@ -83,6 +92,7 @@ CONFIRM_DAYS = 3
 SEND_PAUSE_SECONDS = 0.1               # между сообщениями (лимиты Telegram)
 WRITE_ASK_MAX = 2                      # окно «Разрешите боту писать» - не больше двух раз
 WRITE_ASK_PAUSE_DAYS = 14              # второй раз - не раньше, чем через 14 дней после первого
+REACH_RECHECK_DAYS = 7                 # «может ли бот писать» (getChat) - перепроверка не чаще раза в неделю
 PROBE_HOURS = 24                       # заблокировавших бота проверяем не чаще раза в сутки
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[^@\s]{2,}$")
 
@@ -91,6 +101,9 @@ CREATE TABLE IF NOT EXISTS notify_settings (
     telegram_id        INTEGER PRIMARY KEY,
     tg                 INTEGER NOT NULL DEFAULT 0,  -- бот может писать (разрешили в мини-аппе)
     tg_blocked_at      TEXT,                        -- Telegram ответил 403: бот заблокирован
+    tg_can_write       INTEGER,                     -- бот может писать: 1 / 0 / NULL - неизвестно (см. выше)
+    tg_can_write_at    TEXT,
+    tg_off_at          TEXT,                        -- человек сам выключил уведомления в Telegram
     tg_blocked_reason  TEXT,                        -- текст последнего отказа Telegram (для разбора)
     tg_probe_at        TEXT,                        -- последняя проверка, не разблокирован ли бот
     email              TEXT,
@@ -152,6 +165,10 @@ def conn():
             for col in ("tg_blocked_reason", "tg_probe_at"):  # базы до 05.11.2026
                 if col not in have:
                     c.execute(f"ALTER TABLE notify_settings ADD COLUMN {col} TEXT")
+            if "tg_can_write" not in have:  # базы до 06.11.2026
+                c.execute("ALTER TABLE notify_settings ADD COLUMN tg_can_write INTEGER")
+                c.execute("ALTER TABLE notify_settings ADD COLUMN tg_can_write_at TEXT")
+                c.execute("ALTER TABLE notify_settings ADD COLUMN tg_off_at TEXT")
             c.commit()
         _schema_ready = True
     return c
@@ -175,10 +192,16 @@ def _settings_row(telegram_id):
     return conn().execute("SELECT * FROM notify_settings WHERE telegram_id = ?", (telegram_id,)).fetchone()
 
 
+def tg_on(r):
+    """Строка notify_settings -> слать ли в Telegram: бот может писать (сам включил / Telegram сказал) и человек
+    сам не выключал."""
+    return bool(r and not r["tg_blocked_at"] and not r["tg_off_at"] and (r["tg"] or r["tg_can_write"] == 1))
+
+
 def settings(telegram_id):
     r = _settings_row(telegram_id)
     return {
-        "tg": bool(r and r["tg"] and not r["tg_blocked_at"]),
+        "tg": tg_on(r),
         "tg_blocked": bool(r and r["tg_blocked_at"]),
         "email": r["email"] if r else None,
         "email_verified": bool(r and r["email_verified_at"]),
@@ -200,8 +223,20 @@ def _upsert(telegram_id, now_iso, **fields):
 
 
 def set_tg(telegram_id, allowed, now_iso):
-    """Мини-апп сообщил итог requestWriteAccess (или пользователь выключил Telegram у себя)."""
-    _upsert(telegram_id, now_iso, tg=int(bool(allowed)), tg_blocked_at=None)
+    """Переключатель Telegram во вкладке «Поиски» или «Разрешить» в окне Telegram: включил - tg = 1, выключил -
+    tg_off_at (тогда уведомления не идут, даже если бот может писать)."""
+    if allowed:
+        _upsert(telegram_id, now_iso, tg=1, tg_off_at=None, tg_blocked_at=None, tg_can_write=1, tg_can_write_at=now_iso)
+    else:
+        _upsert(telegram_id, now_iso, tg=0, tg_off_at=now_iso)
+
+
+def note_reach(telegram_id, can_write, now_iso):
+    """Узнали, может ли бот писать человеку (рассылка дошла / «chat not found», проверка getChat)."""
+    fields = {"tg_can_write": int(bool(can_write)), "tg_can_write_at": now_iso}
+    if can_write:
+        fields["tg_blocked_at"] = None
+    _upsert(telegram_id, now_iso, **fields)
 
 
 def _blocked_error(e):
@@ -217,12 +252,54 @@ def _unblock(telegram_id, now_iso, why):
 
 def note_write_allowed(telegram_id, now_iso):
     """Telegram сказал при открытии мини-аппа, что бот может писать человеку (allows_write_to_pm в initData):
-    отметка «бот заблокирован» больше не верна. Включён ли Telegram (tg), не трогаем. -> сняли ли."""
+    запоминаем это (tg_can_write) и снимаем отметку «бот заблокирован». Выключенные самим человеком уведомления
+    не включаем. Пишем в базу, только если что-то изменилось (вызывается на каждом запросе). -> сняли ли отметку."""
     r = _settings_row(telegram_id)
+    if r and r["tg_can_write"] == 1 and not r["tg_blocked_at"]:
+        return False
+    _upsert(telegram_id, now_iso, tg_can_write=1, tg_can_write_at=now_iso)
     if not r or not r["tg_blocked_at"]:
         return False
     _unblock(telegram_id, now_iso, "Telegram разрешает боту писать (мини-апп открыт)")
     return True
+
+
+def check_reach(now=None, call=None, recheck_days=REACH_RECHECK_DAYS, limit=None):
+    """Может ли бот писать: getChat по тем, про кого неизвестно или кто бота не запускал (раз в recheck_days;
+    сообщения нет, человек ничего не видит). -> {"ok": N, "no": N, "checked": N}."""
+    now = now or lots.now_msk()
+    now_iso = _iso(now)
+    since = _iso(now - datetime.timedelta(days=recheck_days))
+    rows = conn().execute(
+        "SELECT u.telegram_id FROM users u LEFT JOIN notify_settings n ON n.telegram_id = u.telegram_id "
+        "WHERE n.telegram_id IS NULL OR n.tg_can_write IS NULL OR "
+        "(n.tg_can_write = 0 AND (n.tg_can_write_at IS NULL OR n.tg_can_write_at < ?))", (since,)).fetchall()
+    st = {"ok": 0, "no": 0, "checked": 0}
+    for r in rows[:limit] if limit else rows:
+        tid = r[0]
+        try:
+            (call or telegram.call)("getChat", chat_id=tid)
+        except telegram.TelegramError as e:
+            if not _blocked_error(e):
+                break  # нет связи с релеем или лимит - в следующий раз
+            note_reach(tid, False, now_iso)
+            st["no"] += 1
+        else:
+            note_reach(tid, True, now_iso)
+            st["ok"] += 1
+        st["checked"] += 1
+        time.sleep(SEND_PAUSE_SECONDS)
+    return st
+
+
+def reach_counts():
+    """Сколько людей боту доступно: {"users", "can_write", "no", "unknown", "tg_on"} (для сводки)."""
+    c = conn()
+    users = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    rows = c.execute("SELECT * FROM notify_settings").fetchall()
+    can = sum(1 for r in rows if r["tg_can_write"] == 1 and not r["tg_blocked_at"])
+    no = sum(1 for r in rows if r["tg_can_write"] == 0 or r["tg_blocked_at"])
+    return {"users": users, "can_write": can, "no": no, "unknown": users - can - no, "tg_on": sum(1 for r in rows if tg_on(r))}
 
 
 def _probe_tg(chat_id):
@@ -236,7 +313,8 @@ def recheck_blocked(now=None, probe=_probe_tg):
     now = now or lots.now_msk()
     now_iso = _iso(now)
     since = _iso(now - datetime.timedelta(hours=PROBE_HOURS))
-    rows = conn().execute("SELECT telegram_id FROM notify_settings WHERE tg = 1 AND tg_blocked_at IS NOT NULL "
+    rows = conn().execute("SELECT telegram_id FROM notify_settings WHERE (tg = 1 OR tg_can_write = 1) "
+                          "AND tg_off_at IS NULL AND tg_blocked_at IS NOT NULL "
                           "AND (tg_probe_at IS NULL OR tg_probe_at < ?)", (since,)).fetchall()
     stats = {"checked": 0, "unblocked": 0}
     for r in rows:
@@ -267,7 +345,7 @@ def write_ask_due(telegram_id, now=None):
     r = _settings_row(telegram_id)
     if not r:
         return True
-    if r["tg"] and not r["tg_blocked_at"]:
+    if (r["tg"] or r["tg_can_write"] == 1) and not r["tg_blocked_at"]:
         return False
     if r["write_asks"] >= WRITE_ASK_MAX:
         return False
@@ -620,7 +698,8 @@ def deliver_tg(now=None, send=_send_tg):
                 desc = str(e).lower()
                 if _blocked_error(e):
                     # бот заблокирован - не пишем, пока не узнаем, что снова можно (recheck_blocked и др.)
-                    _upsert(tid, now_iso, tg_blocked_at=now_iso, tg_blocked_reason=str(e)[:300], tg_probe_at=now_iso)
+                    _upsert(tid, now_iso, tg_blocked_at=now_iso, tg_blocked_reason=str(e)[:300], tg_probe_at=now_iso,
+                            tg_can_write=0, tg_can_write_at=now_iso)
                     print(f"[уведомления] Telegram не даёт писать пользователю {tid}: {e}", flush=True)
                     _mark([x["id"] for x in evs], "tg", "failed", now_iso)
                     stats["failed"] += 1
@@ -708,6 +787,12 @@ def run_pass(now=None):
     with _pass_lock:
         now = now or lots.now_msk()
         unblocked = recheck_blocked(now)["unblocked"]  # до событий: разблокировавшим они уже придут
+        try:
+            reach = check_reach(now)  # кому бот может писать (getChat, без сообщений; раз в неделю на человека)
+            if reach["checked"]:
+                print(f"[уведомления] может ли бот писать: {reach}", flush=True)
+        except Exception as e:  # noqa: BLE001 - проверка не должна мешать уведомлениям
+            print(f"[уведомления] проверка getChat упала: {type(e).__name__}: {e}", flush=True)
         out = detect(now)
         out["unblocked"] = unblocked
         out["tg"] = deliver_tg(now)
@@ -750,4 +835,8 @@ def start():
 
 
 if __name__ == "__main__":
-    print(run_pass())
+    import sys
+    if sys.argv[1:] == ["reach"]:  # кому бот может писать: проверка getChat всех, про кого неизвестно
+        print(check_reach(recheck_days=0), reach_counts())
+    else:
+        print(run_pass())

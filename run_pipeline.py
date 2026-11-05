@@ -202,7 +202,28 @@ def _weekly_summary(now):
     except Exception as e:
         lines.append(f"(учёт расходов недоступен: {e})")
     lines.append(_photo_line())
+    lines.append(_users_line())
     return "\n".join(lines)
+
+
+def _users_line():
+    """Строка сводки (с 06.11.2026): новые и активные за неделю, сколько из пришедших на прошлой неделе
+    вернулись, кому бот может писать (GET /api/stats/users)."""
+    api_url = (config.MINIAPP_API_URL or "").rstrip("/")
+    if not api_url or not config.MINIAPP_IMPORT_TOKEN:
+        return "Пользователи: сервер мини-аппа не настроен."
+    try:
+        r = requests.get(f"{api_url}/api/stats/users", headers={"X-Import-Token": config.MINIAPP_IMPORT_TOKEN},
+                         timeout=30)
+        r.raise_for_status()
+        s = r.json()
+    except (requests.RequestException, ValueError) as e:
+        return f"Пользователи: счётчик недоступен ({str(e)[:80]})."
+    prev = s["weeks"][-2] if len(s.get("weeks") or []) >= 2 else None
+    reach = s.get("reach") or {}
+    return (f"Пользователи: всего {s['users']}, новых за неделю {s['new_7d']}, активных {s['active_7d']}"
+            + (f"; из пришедших на прошлой неделе вернулись {prev['back']} из {prev['came']}" if prev and prev["came"] else "")
+            + (f"; бот может писать {reach.get('can_write')} из {reach.get('users')}" if reach else "") + ".")
 
 
 def _photo_line():
