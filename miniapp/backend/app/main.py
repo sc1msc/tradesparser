@@ -33,6 +33,11 @@ API мини-аппа honestlot (FastAPI) + раздача статики фро
   GET    /api/stats/photos       - (ключ импорта) сколько лотов ленты с какими фото (сводка с ПК)
   GET    /api/etp-lots           - (ключ импорта) лоты, которые сервер сам собрал с площадок
                                    (etp_collect.py) - ПК дописывает новые в лист lots
+  GET    /api/cars, POST /api/cars - (ключ импорта) справочник по VIN (cars.py) - ПК читает и пишет его
+                                   вместо листа vin_cache
+  GET    /api/source-lots        - (ключ импорта) сводка всех листингов (source_lots.py, сбор агрегатора
+                                   сервером в тени - agg_collect.py) для сверки с листом lots на ПК
+  POST   /api/source-lots        - (ключ импорта) перенос листа lots с ПК (source_sync.py --to-server)
   GET    /api/watchlist          - (ключ импорта) лоты из избранного, чей итог
                                    торгов ещё неизвестен - ПК перечитывает их на сайте
   POST   /api/lot-status         - (ключ импорта) статусы, перечитанные с сайта
@@ -72,8 +77,8 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import (auth, backup, billing, cars, db, docphotos, etp_collect, imgproxy, lots, notify, searches, site,
-               status_refresh, watchdog)
+from . import (agg_collect, auth, backup, billing, cars, db, docphotos, etp_collect, imgproxy, lots, notify, searches,
+               site, source_lots, status_refresh, watchdog)
 
 FRONTEND_DIR = os.environ.get("HONESTLOT_FRONTEND_DIR") or os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "frontend"
@@ -87,6 +92,7 @@ async def lifespan(_app):
     billing.start()   # автопродление подписок (только если оплата включена)
     status_refresh.start()  # статус торгов: агрегатор и ЭТП несколько раз в день
     etp_collect.start()     # новые лоты прямо с площадок, вместе с агрегатором
+    agg_collect.start()     # новые лоты агрегатора - сервер сам, в тени (если HONESTLOT_AGG_COLLECT=1)
     notify.start()          # уведомления по сохранённым поискам и избранному (если включены)
     yield
 
@@ -311,6 +317,30 @@ def api_cars_upsert(payload: CarsPayload, x_import_token: str = Header(default="
         raise HTTPException(status_code=413, detail=f"не больше {cars.MAX_BATCH} VIN за запрос")
     added, changed, skipped = cars.upsert(payload.cars, _now_iso())
     return {"added": added, "changed": changed, "skipped": skipped}
+
+
+@app.get("/api/source-lots")
+def api_source_lots(x_import_token: str = Header(default="")):
+    """Сводка всех листингов (source_lots.py) и итог последнего прохода сбора агрегатора (agg_collect.py) -
+    для сверки с листом lots на ПК (source_sync.py --check)."""
+    _check_import_token(x_import_token)
+    state = agg_collect.load_state()
+    return {"lots": source_lots.summary(), "counts": source_lots.counts(),
+            "collect": {"enabled": agg_collect.enabled(), "first_pass_at": state.get("first_pass_at"),
+                        "last_pass": state.get("last_pass"), "expired": len(state.get("expired") or {})}}
+
+
+class SourceLotsPayload(BaseModel):
+    lots: list[dict]
+
+
+@app.post("/api/source-lots")
+def api_source_lots_import(payload: SourceLotsPayload, x_import_token: str = Header(default="")):
+    """Перенос листа lots с ПК (source_sync.py --to-server): строки, которые уже нашёл сервер, не трогаются."""
+    _check_import_token(x_import_token)
+    if len(payload.lots) > source_lots.MAX_BATCH:
+        raise HTTPException(status_code=413, detail=f"не больше {source_lots.MAX_BATCH} лотов за запрос")
+    return source_lots.import_rows(payload.lots, _now_iso())
 
 
 @app.get("/api/watchlist")

@@ -8,8 +8,9 @@ COPY miniapp/backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # etp_status, parse_lot, nextjs_json - сервер сам читает статусы торгов (app/status_refresh.py);
-# etp_lots - сервер сам собирает лоты с площадок (app/etp_collect.py)
-COPY lot_metrics.py bidding_schedule.py etp_status.py etp_lots.py parse_lot.py nextjs_json.py /app/
+# etp_lots - сервер сам собирает лоты с площадок (app/etp_collect.py);
+# parse_search, collect_rules - и лоты агрегатора (app/agg_collect.py, с 05.11.2026)
+COPY lot_metrics.py bidding_schedule.py etp_status.py etp_lots.py parse_lot.py nextjs_json.py parse_search.py collect_rules.py /app/
 COPY miniapp/backend/app /app/app
 COPY miniapp/frontend /app/frontend
 # тексты рассылок (app/broadcast.py): python -m app.broadcast ... broadcasts/<файл>.txt

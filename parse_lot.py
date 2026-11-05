@@ -12,7 +12,13 @@ BeautifulSoup - вместо этого из страницы вытаскива
 Использование:
     from parse_lot import parse_lot_html
     data = parse_lot_html(html_text, url="https://.../lot/7168718")
+
+lot_details(html) - из той же страницы то, что нужно мини-аппу и чего нет в листе lots (все фото,
+график, форма торгов, описание): раньше жило в export_to_miniapp.fetch_details, с 05.11.2026 - здесь,
+чтобы сервер мини-аппа, собирая лоты агрегатора сам (app/agg_collect.py), брал подробности из той же
+страницы, что и строку лота, а не скачивал карточку второй раз.
 """
+import datetime
 import re
 
 import bidding_schedule
@@ -22,6 +28,12 @@ from nextjs_json import extract_combined_payload, find_json_value, resolve_text_
 
 VIN_RE = re.compile(r"\b([A-HJ-NPR-Z0-9]{17})\b")
 MILEAGE_RE = re.compile(r"пробег[а-я]*[:\s]*([\d\s]{3,10})\s*км", re.IGNORECASE)
+IMAGE_EXTS = {"jpg", "jpeg", "png", "webp"}
+GENERIC_TITLE = "Торги России"  # заголовок страницы, когда лота на сайте нет
+
+
+class LotNotFound(Exception):
+    """Страница лота есть, но лота на ней нет (призрак или удалённый лот)."""
 
 
 def _extract_vin_from_text(text):
@@ -129,6 +141,55 @@ def parse_lot_html(html, url=None):
         "debtor_inn": debtor.get("inn"),
         "description": description,
         "raw_lot": lot,  # весь исходный объект - на случай, если понадобится что-то ещё
+    }
+
+
+def _title(obj, key):
+    value = obj.get(key)
+    return value.get("title") if isinstance(value, dict) else value
+
+
+def lot_details(html):
+    """Карточка лота -> то, что нужно мини-аппу и чего нет в таблице (запись кэша карточек
+    export_to_miniapp.DETAILS_CACHE_FILE). Лота на странице нет - LotNotFound (страница с общим
+    заголовком, как у несуществующего лота) или ValueError (нет JSON лота - сбой или вёрстка)."""
+    payload = extract_combined_payload(html)
+    lot, _ = find_json_value(payload, "lot", kind="object")
+    if lot is None:
+        title = re.search(r"<title>(.*?)</title>", html, re.S)
+        if title and title.group(1).strip() == GENERIC_TITLE:
+            raise LotNotFound("лота нет на сайте")
+        raise ValueError("на странице не найден JSON лота")
+    photos = []
+    for pic in lot.get("pictures") or []:
+        link = pic.get("link")
+        if not link:
+            continue
+        ext = (pic.get("ext") or link.rsplit(".", 1)[-1]).lower()
+        if ext in IMAGE_EXTS:
+            photos.append({"full": link, "thumb": pic.get("thumb_link") or link})
+    periods = [
+        {"begin": p.get("begin"), "end": p.get("end"), "bid_end": p.get("bid_end"), "price": p.get("price")}
+        for p in lot.get("bidding_periods") or []
+    ]
+    stages = lot.get("stages") or {}
+    trade_form = lot.get("trade_form") or ""
+    return {
+        "photos": photos,
+        "periods": periods,
+        "trade_form": trade_form,
+        # trade_form_id 5 на сайте - "публичное предложение"; проверяем и по
+        # тексту, и по наличию графика - на случай смены id.
+        "is_public_offer": bool(periods) or "публичн" in trade_form.lower() or lot.get("trade_form_id") == 5,
+        "status": _title(lot, "status"),
+        "platform": _title(lot, "marketplace"),
+        # Длинное описание бывает ссылкой "$81" на отдельный чанк (nextjs_json.resolve_text_ref), у лотов
+        # ЦДТ - HTML-разметкой площадки (lot_metrics.description_text).
+        "description": lot_metrics.description_text(resolve_text_ref(payload, lot.get("information"))),
+        "applications_end": stages.get("end_bid_time"),
+        "etp_url": etp_status.etp_link(lot),  # кнопка «Открыть лот на сайте торгов»
+        "efrsb_url": etp_status.efrsb_link(lot),  # объявление на ЕФРСБ: кнопка лота «вне ЭТП» ведёт сюда
+        "fetched_at": datetime.datetime.now().isoformat(timespec="seconds"),
     }
 
 

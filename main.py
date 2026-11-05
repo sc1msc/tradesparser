@@ -78,13 +78,13 @@ import collections
 import datetime
 import json
 import os
-import re
 import time
 
 import requests
 
 import automation
 import bidding_schedule
+import collect_rules
 import config
 import etp_lots
 import nextjs_json
@@ -130,65 +130,16 @@ def fetch(url, session):
         return resp.text
 
 
-class CardFailures:
-    """
-    Сбои чтения карточек лотов за один проход (новые лоты, перепроверка
-    публичных предложений, карточки для мини-аппа). Единичные сбои сайта -
-    норма. Уведомление (automation.alert) - если не прочиталась заметная
-    доля карточек (config.SITE_FAILED_SHARE_ALERT) или несколько подряд
-    (config.SITE_MAX_ERRORS_IN_ROW): тогда сайт лежит, и проход надо
-    остановить, а не ждать повторов по каждой из сотен карточек.
-    """
+class CardFailures(collect_rules.CardFailures):
+    """Сбои чтения карточек лотов за проход (collect_rules.CardFailures - общий с сервером): уведомление -
+    automation.alert."""
 
     def __init__(self, what):
-        self.what = what  # начало текста уведомления: "Перепроверка публичных предложений"
-        self.total = 0    # карточек обработано - прочитанных и нет
-        self.failed = 0
-        self.in_row = 0
-        self.last_error = ""
-
-    @property
-    def stopped(self):
-        return self.in_row >= config.SITE_MAX_ERRORS_IN_ROW
-
-    def ok(self):
-        self.total += 1
-        self.in_row = 0
-
-    def fail(self, error):
-        """Карточка не прочиталась. -> True, если проход пора остановить."""
-        self.total += 1
-        self.failed += 1
-        self.in_row += 1
-        self.last_error = str(error)[:150]
-        return self.stopped
-
-    def report(self, planned=None):
-        """Уведомление в конце прохода, если было о чём. planned - сколько
-        карточек собирались прочитать (для "не проверено N")."""
-        if self.stopped:
-            left = planned - self.total if planned else 0
-            automation.alert(
-                f"{self.what}: {self.in_row} карточек лотов подряд не прочитались (последняя ошибка: "
-                f"{self.last_error}) - сайт торгов не отвечает или изменилась вёрстка. Проход остановлен"
-                + (f", не проверено {left} из {planned} - в следующий прогон." if left > 0 else "."))
-        elif self.failed >= 3 and self.failed > self.total * config.SITE_FAILED_SHARE_ALERT:
-            automation.alert(
-                f"{self.what}: не прочитались {self.failed} из {self.total} карточек лотов (последняя "
-                f"ошибка: {self.last_error}) - сайт торгов сбоит или изменилась вёрстка карточки.")
+        super().__init__(what, automation.alert)
 
 
-def _final_deadline_passed(applications_end, periods_text, now):
-    """Окончательный дедлайн - позднейшее из applications_end и конца
-    графика (bidding_schedule.final_deadline). Нераспознанная дата -
-    считаем, что не прошёл: лучше лишний раз перечитать карточку, чем
-    пропустить лот."""
-    try:
-        end_dt = datetime.datetime.strptime(
-            bidding_schedule.final_deadline(applications_end, periods_text), bidding_schedule.DATE_FORMAT)
-    except (ValueError, TypeError):
-        return False
-    return end_dt < now
+# Окончательный дедлайн прошёл (collect_rules.final_deadline_passed - общий с сервером).
+_final_deadline_passed = collect_rules.final_deadline_passed
 
 
 def _last_aggregator_update(now):
@@ -514,33 +465,16 @@ def _add_new_lot(lot_stub, session, sheet_state, from_etp, etp_dups, cards, new_
         etp_dups[lot_id] = same
         return "skip"
 
-    # пробег: сначала то, что нашли в самой карточке лота,
-    # иначе - то, что удалось вытащить из заголовка/описания на странице поиска
-    mileage = lot_data.get("mileage_km") or lot_stub.get("mileage_km")
-
-    row = dict(lot_data)
-    row["mileage_km"] = mileage
-    row["scraped_at"] = datetime.datetime.now().isoformat(timespec="seconds")
-    row["status_checked_at"] = row["scraped_at"]
-
+    # пробег: сначала то, что нашли в самой карточке лота, иначе - из названия в выдаче поиска
+    row = collect_rules.new_lot_row(lot_data, lot_stub, datetime.datetime.now())
     sheet_state.upsert(row)
     new_lot_ids.add(lot_id)
     return "added"
 
 
-# Не легковая машина, хотя в названии «автомобиль» и VIN: грузовики, фургоны, прицепы (в «Легковом
-# транспорте» агрегатора их нет, а без категории и в «Коммерческом» - полно).
-_COMMERCIAL_RE = re.compile(r"грузов|фургон|прицеп|автобус|самосвал|тягач|бортов|спецтехник|эвакуатор|автокран", re.I)
-
-
-def _uncategorized_car(lot_stub):
-    """Лот поиска без подкатегории (category_ids: [1] «Транспорт и техника», [40] или пусто), а по названию -
-    легковая машина: не грузовик, не фургон, не прицеп. Лоты «Коммерческого транспорта» ([1, 3, 51] и т.п.) не
-    берём: там среди редких легковых (Opel Astra у ELECTRO-TORGI) - краны, прицепы, Газели и права требования
-    (03.11.2026: 289 кандидатов с ними против 162 без них, из 36 машин сверки с tbankrot - 28 и 26)."""
-    title = (lot_stub.get("title") or "").replace("*^^", "").replace("^^*", "")  # подсветка слова поиска
-    return set(lot_stub.get("category_ids") or []) <= {1, 40} and etp_lots.is_vehicle(title) \
-        and not _COMMERCIAL_RE.search(title)
+# Машина без подкатегории «Легковой транспорт» (collect_rules.uncategorized_car - общий с сервером).
+_COMMERCIAL_RE = collect_rules.COMMERCIAL_RE
+_uncategorized_car = collect_rules.uncategorized_car
 
 
 def search_uncategorized_cars(session, sheet_state, from_etp, etp_dups, cards, new_lot_ids):

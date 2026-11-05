@@ -83,23 +83,21 @@ import etp_lots
 import etp_status
 import lot_metrics
 import main
+import parse_lot
 import vin_cache
-from nextjs_json import extract_combined_payload, find_json_value, resolve_text_ref
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets.readonly"]
 SOURCE_SHEET = "lots_current_month"
 DETAILS_CACHE_FILE = "miniapp_details_cache.json"
 DAMAGE_CACHE_FILE = "damage_check_cache.json"  # вердикты проверки фото (check_damage_photos.py)
 PREVIEW_FILE = "miniapp_export_preview.json"
-IMAGE_EXTS = {"jpg", "jpeg", "png", "webp"}
 GHOST_CONFIRM_HOURS = 6
-GENERIC_TITLE = "Торги России"  # заголовок страницы, когда лота на сайте нет
 BACKUP_DIR = "miniapp_backups"
 BACKUP_KEEP = 7
 
 
-class LotNotFound(Exception):
-    """Страница лота есть, но лота на ней нет (призрак или удалённый лот)."""
+# Страница лота есть, но лота на ней нет (призрак или удалённый лот) - parse_lot.LotNotFound.
+LotNotFound = parse_lot.LotNotFound
 
 
 def _to_int(value):
@@ -128,56 +126,14 @@ def _save_cache(cache):
     os.replace(tmp, DETAILS_CACHE_FILE)
 
 
-def _title(obj, key):
-    value = obj.get(key)
-    return value.get("title") if isinstance(value, dict) else value
-
-
 # Ссылка на лот на самой ЭТП - туда ведёт кнопка «Открыть лот на сайте торгов» (etp_status.etp_link).
 etp_link = etp_status.etp_link
 
 
 def fetch_details(url, session):
-    """Карточка лота -> то, что нужно мини-аппу и чего нет в таблице."""
-    html = main.fetch(url, session)
-    payload = extract_combined_payload(html)
-    lot, _ = find_json_value(payload, "lot", kind="object")
-    if lot is None:
-        title = re.search(r"<title>(.*?)</title>", html, re.S)
-        if title and title.group(1).strip() == GENERIC_TITLE:
-            raise LotNotFound("лота нет на сайте")
-        raise ValueError("на странице не найден JSON лота")
-    photos = []
-    for pic in lot.get("pictures") or []:
-        link = pic.get("link")
-        if not link:
-            continue
-        ext = (pic.get("ext") or link.rsplit(".", 1)[-1]).lower()
-        if ext in IMAGE_EXTS:
-            photos.append({"full": link, "thumb": pic.get("thumb_link") or link})
-    periods = [
-        {"begin": p.get("begin"), "end": p.get("end"), "bid_end": p.get("bid_end"), "price": p.get("price")}
-        for p in lot.get("bidding_periods") or []
-    ]
-    stages = lot.get("stages") or {}
-    trade_form = lot.get("trade_form") or ""
-    return {
-        "photos": photos,
-        "periods": periods,
-        "trade_form": trade_form,
-        # trade_form_id 5 на сайте - "публичное предложение"; проверяем и по
-        # тексту, и по наличию графика - на случай смены id.
-        "is_public_offer": bool(periods) or "публичн" in trade_form.lower() or lot.get("trade_form_id") == 5,
-        "status": _title(lot, "status"),
-        "platform": _title(lot, "marketplace"),
-        # Длинное описание бывает ссылкой "$81" на отдельный чанк (nextjs_json.resolve_text_ref), у лотов
-        # ЦДТ - HTML-разметкой площадки (lot_metrics.description_text).
-        "description": lot_metrics.description_text(resolve_text_ref(payload, lot.get("information"))),
-        "applications_end": stages.get("end_bid_time"),
-        "etp_url": etp_link(lot),
-        "efrsb_url": etp_status.efrsb_link(lot),  # объявление на ЕФРСБ: кнопка лота «вне ЭТП» ведёт сюда
-        "fetched_at": datetime.datetime.now().isoformat(timespec="seconds"),
-    }
+    """Карточка лота -> то, что нужно мини-аппу и чего нет в таблице (parse_lot.lot_details - тот же
+    разбор, что у сервера мини-аппа, когда он собирает лоты агрегатора сам)."""
+    return parse_lot.lot_details(main.fetch(url, session))
 
 
 def lot_id_of(row):

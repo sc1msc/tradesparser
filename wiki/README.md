@@ -111,6 +111,7 @@ HonestLot Pro; до 30.11.2026 Pro бесплатно для всех, новы�
 | `lot_metrics.py` (процент, «битые», тип лота, VIN, госномер, описание без HTML) | numbers, glossary, data-sources |
 | `bidding_schedule.py` (цена и срок публичного предложения) | numbers |
 | `etp_lots.py`, `etp_status.py`, `miniapp/backend/app/etp_collect.py`, `status_refresh.py` (лоты и статусы с площадок) | miniapp-internals, pipeline, data-sources, runbook, product, faq, numbers |
+| `collect_rules.py`, `miniapp/backend/app/agg_collect.py`, `source_lots.py`, `source_sync.py` (сбор агрегатора на сервере, переезд в базу) | miniapp-internals, architecture, config, pipeline, runbook |
 | шаги `run_pipeline.py`, `config.py` | pipeline, config, runbook |
 | `fill_dtp.py`, `tronk_dtp.py` (ДТП по VIN) | pipeline, data-sources, miniapp-guide, faq, costs |
 | новые `automation.alert(...)` | runbook |
