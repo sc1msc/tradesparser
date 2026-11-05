@@ -1340,6 +1340,78 @@ function marketBlock(lot) {
     lot.mileage_estimated ? h("div", { class: "sub" }, "Оценка сделана по примерному пробегу.") : null);
 }
 
+// Осмотр и вопросы организатору торгов (org_requests.py, 05.11.2026): галочки -> письмо от «Алины из HonestLot» ->
+// ответ целиком на экране лота (суть - телефон человека, который показывает машину) и сообщение в бот. Один запрос
+// на лот: кто нажал вторым, ждёт тот же ответ. Спросить - Pro.
+const PHONE_RE = /(?:\+7|8)[\s(-]*\d{3}[\s)-]*\d{3}[\s-]*\d{2}[\s-]*\d{2}/g;
+function phoneButtons(text) {
+  const phones = [...new Set((text.match(PHONE_RE) || []).map((p) => p.trim()))];
+  return phones.map((p) => h("div", { class: "ask-phone" },
+    h("a", { href: "tel:" + p.replace(/[^\d+]/g, "") }, p),
+    h("button", { class: "copy", onclick: () => {
+      navigator.clipboard && navigator.clipboard.writeText(p).then(() => toast("Телефон скопирован"), () => {});
+    } }, "Скопировать")));
+}
+function askBlock(lot) {
+  const a = lot.ask;
+  if (!a || (a.state === "none" && !a.can_ask)) return null;  // функция выключена или у лота нет почты организатора
+  const box = h("div", { class: "block ask" });
+  const fill = (...items) => box.replaceChildren(...items.filter(Boolean));  // replaceChildren пишет null текстом
+  const title = () => h("h3", {}, "Осмотр и вопросы организатору");
+  const send = async (keys) => {
+    if (locked("ask")) return;
+    try {
+      const st = await api(`/lots/${encodeURIComponent(lot.id)}/ask`, { method: "POST", body: JSON.stringify({ questions: keys }) });
+      hapticNotify("success");
+      render(st);
+      toast("Лот в избранном — пришлём ответ в бот");
+    } catch (e) {
+      if (e.status === 402) return showPaywall("ask");
+      toast(e.detail || "Не получилось отправить, попробуйте ещё раз");
+    }
+  };
+  const render = (st) => {
+    if (st.state === "answered") {
+      const ans = st.answer || {};
+      const photos = ans.photos || [];
+      fill(h("h3", {}, "Ответ организатора", ans.at ? ` · ${dShort(ans.at)}` : ""),
+        h("div", { class: "ask-answer" }, ans.text || "Организатор прислал только фото"),
+        ...phoneButtons(ans.text || ""),
+        photos.length ? h("div", { class: "ask-photos" }, photos.map((p, i) =>
+          h("button", { "aria-label": "Фото из ответа", onclick: () => openViewer(photos, i) },
+            h("img", { src: p.thumb || p.full, alt: "", loading: "lazy" })))) : null);
+      return;
+    }
+    if (st.state === "waiting") {
+      fill(title(),
+        h("div", {}, st.sent ? `Написали организатору ${dShort(st.asked_at)}. Обычно отвечают за 1–3 дня`
+          : "Письмо уйдёт организатору в рабочее время — по будням с 9 до 18"),
+        st.waiting > 1 ? h("div", { class: "sub" }, `Ответа ждут ${st.waiting} чел.`) : null,
+        st.i_wait ? h("div", { class: "sub" }, "Пришлём ответ в бот, лот — в избранном")
+          : h("button", { class: "btn ghost", onclick: () => send(st.asked || []) }, "Сообщить, когда ответят"));
+      return;
+    }
+    if (st.late) {
+      fill(title(), h("div", { class: "sub" }, "До конца приёма заявок меньше суток — организатор уже не успеет ответить."));
+      return;
+    }
+    const checks = st.questions.map((q) => {
+      const input = h("input", { type: "checkbox" });
+      input.checked = q.default;
+      return { key: q.key, input, row: h("label", { class: "ask-q" }, input, h("span", {}, q.label)) };
+    });
+    fill(title(), ...checks.map((c) => c.row),
+      h("button", { class: "btn", onclick: () => {
+        const keys = checks.filter((c) => c.input.checked).map((c) => c.key);
+        if (!keys.length) return toast("Отметьте хотя бы один вопрос");
+        send(keys);
+      } }, "Спросить организатора"),
+      h("div", { class: "sub" }, "Напишем организатору от HonestLot. Ответ появится здесь, пришлём уведомление в бот"));
+  };
+  render(a);
+  return box;
+}
+
 async function renderLot(id) {
   overlay.replaceChildren(h("div", { class: "screen no-tabs" }, backbar(), h("div", { class: "loader" }, "Загружаем лот…")));
   loadRef();
@@ -1428,6 +1500,7 @@ async function renderLot(id) {
       lot.etp_url || !lot.efrsb_url ? "Открыть лот на сайте торгов" : "Открыть объявление на Федресурсе"));
   const blocks = [
     deadlineBlock,
+    askBlock(lot),
     damageBox(lot),
     marketBlock(lot),
     dtpBlock(lot),
@@ -1783,6 +1856,7 @@ const PAYWALL = {
   favs: ["Избранное — в подписке Pro", "Сохраняйте лоты и следите за итогами торгов и перевыставлением машин."],
   searches: ["Сохранённые поиски — в подписке Pro", "Сохраните поиск — и бот напишет, как только появится подходящая машина."],
   dtp: ["История ДТП — в подписке Pro", "Даты, места и схемы повреждений из ДТП машины — чтобы понимать, куда был удар."],
+  ask: ["Вопросы организатору — в подписке Pro", "Спросим у организатора, где стоит машина, кому звонить для осмотра, есть ли ключи и ПТС, — ответ придёт сюда и в бот."],
 };
 function showPaywall(kind) {
   haptic();

@@ -62,16 +62,19 @@ def _send(to, subject, text, headers=None):
     port = int(os.environ.get("HONESTLOT_SMTP_PORT", "465"))
     user = os.environ.get("HONESTLOT_SMTP_USER", "")
     sender = os.environ.get("HONESTLOT_SMTP_FROM") or user
+    headers = dict(headers or {})
     msg = EmailMessage()
-    msg["From"] = formataddr(("HonestLot", sender))
+    # From, Reply-To и Message-ID можно задать своими (письма организаторам от Алины, org_requests.py)
+    msg["From"] = headers.pop("From", None) or formataddr(("HonestLot", sender))
     msg["To"] = to
     msg["Subject"] = subject
     msg["Date"] = formatdate(localtime=True)
     # Message-ID на нашем домене: без него часть почтовиков ставит свой или считает письмо спамом
-    msg["Message-ID"] = make_msgid(domain=sender.rpartition("@")[2] or None)
-    if os.environ.get("HONESTLOT_SMTP_REPLY_TO"):
-        msg["Reply-To"] = os.environ["HONESTLOT_SMTP_REPLY_TO"]
-    for name, value in (headers or {}).items():
+    msg["Message-ID"] = headers.pop("Message-ID", None) or make_msgid(domain=sender.rpartition("@")[2] or None)
+    reply_to = headers.pop("Reply-To", None) or os.environ.get("HONESTLOT_SMTP_REPLY_TO")
+    if reply_to:
+        msg["Reply-To"] = reply_to
+    for name, value in headers.items():
         msg[name] = value
     msg.set_content(text)
     try:

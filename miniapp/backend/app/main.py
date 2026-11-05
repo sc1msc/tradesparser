@@ -77,8 +77,8 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import (agg_collect, auth, backup, billing, cars, db, docphotos, etp_collect, imgproxy, lots, notify, searches,
-               site, source_lots, status_refresh, watchdog)
+from . import (agg_collect, auth, backup, billing, cars, db, docphotos, etp_collect, imgproxy, lots, notify,
+               org_requests, searches, site, source_lots, status_refresh, watchdog)
 
 FRONTEND_DIR = os.environ.get("HONESTLOT_FRONTEND_DIR") or os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "frontend"
@@ -94,6 +94,7 @@ async def lifespan(_app):
     etp_collect.start()     # новые лоты прямо с площадок, вместе с агрегатором
     agg_collect.start()     # новые лоты агрегатора - сервер сам, в тени (если HONESTLOT_AGG_COLLECT=1)
     notify.start()          # уведомления по сохранённым поискам и избранному (если включены)
+    org_requests.start()    # запросы организаторам торгов: письма и ответы (если HONESTLOT_ORG_REQUESTS)
     yield
 
 
@@ -150,7 +151,42 @@ def api_lot(lot_id: str, authorization: str = Header(default="")):
     if lot is None:
         raise HTTPException(status_code=404, detail="лот не найден")
     db.log_event(uid, "lot_view", _now_iso(), lot_id=lot_id)
-    return lots.detail(lot, lots.now_msk(), lots.Favs(db.favorite_rows(uid)))
+    out = lots.detail(lot, lots.now_msk(), lots.Favs(db.favorite_rows(uid)))
+    ask = org_requests.state_for(uid, lot_id)
+    if ask is not None:
+        out["ask"] = ask  # блок «Осмотр и вопросы организатору» (org_requests.py)
+    return out
+
+
+class AskPayload(BaseModel):
+    questions: list[str] = []
+
+
+@app.post("/api/lots/{lot_id}/ask")
+def api_lot_ask(lot_id: str, payload: AskPayload, authorization: str = Header(default="")):
+    """Вопросы организатору торгов по лоту (Pro): письмо уйдёт в рабочее время, ответ - на экране лота."""
+    uid = current_user(authorization)
+    if not org_requests.enabled_for(uid):
+        raise HTTPException(status_code=404, detail="Not Found")
+    if not org_requests.can_ask(uid):
+        raise HTTPException(status_code=402, detail="вопросы организатору - в подписке Pro")
+    try:
+        state = org_requests.ask(uid, lot_id, payload.questions)
+    except org_requests.AskError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    db.log_event(uid, "org_ask", _now_iso(), lot_id=lot_id)
+    return state
+
+
+@app.get("/api/org-requests/{request_id}/publish", response_class=HTMLResponse)
+def api_org_publish(request_id: int, sig: str = ""):
+    """Ссылка администратору из сообщения о новом ответе организатора (модерация, org_requests.py)."""
+    if not org_requests.check_sig(request_id, sig):
+        raise HTTPException(status_code=404, detail="Not Found")
+    sent = org_requests.publish(request_id)
+    if sent is None:
+        return HTMLResponse(site.message_page("Ответа нет", "Такого ответа организатора нет в базе."))
+    return HTMLResponse(site.message_page("Опубликовано", f"Ответ показан на экране лота, сообщений ожидающим: {sent}."))
 
 
 @app.get("/api/favorites")

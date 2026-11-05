@@ -465,7 +465,9 @@ def _photo_sets(lot):
         if etp and etp_lots.photo_host(etp[0].get("full")) not in etp_lots.REPLACE_PHOTO_HOSTS:
             etp = []
     sets = []
-    for group in (etp, own):
+    # фото из ответа организатора (org_requests.py) - только лоту без своих фото (решение владельца 05.11.2026)
+    org = lot.get("org_photos") if not (etp or own) else None
+    for group in (etp, own, org):
         if not group:
             continue
         if etp_lots.photo_host(group[0].get("full")) in etp_lots.PROXY_PHOTO_HOSTS:
@@ -664,6 +666,10 @@ def load():
             _cache["lots"] = None
         if _cache["lots"] is None:
             raw = db.all_lots()
+            org = _org_answer_photos()
+            for lot in raw:
+                if lot["lot_id"] in org:
+                    lot["org_photos"] = org[lot["lot_id"]]
             catalog.load_fixes()  # ручные правки справочника (python -m app.catalog fix/rename)
             models_index = build_catalog(raw)
             prepared = [_prepare(lot, models_index) for lot in raw]
@@ -687,6 +693,12 @@ def car_lots(lot):
 def invalidate():
     with _cache_lock:
         _cache["lots"] = None
+
+
+def _org_answer_photos():
+    """Фото из опубликованных ответов организаторов (org_requests.py): лоту без своих фото - в галерею."""
+    from . import org_requests  # там импортируется этот модуль
+    return org_requests.answer_photos_by_lot() if org_requests.enabled() else {}
 
 
 def current_state(lot, now):
