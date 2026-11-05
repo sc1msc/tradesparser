@@ -112,6 +112,9 @@ def current_user(authorization, with_source=False):
     except auth.AuthError as e:
         raise HTTPException(status_code=401, detail=str(e))
     source, ref_code = auth.split_start_param(user.get("start_param"))
+    if user.get("allows_write_to_pm") is True:
+        # Telegram (подпись initData) говорит, что бот может писать: снять отметку «бот заблокирован» (notify.py)
+        notify.note_write_allowed(int(user["id"]), _now_iso())
     if db.touch_user(int(user["id"]), user.get("username"), user.get("first_name"), _now_iso(),
                      source, ref_code):
         billing.claim_trial(int(user["id"]))  # новый пользователь - пробный Pro (до подарка по ссылке)

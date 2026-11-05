@@ -26,8 +26,9 @@ r"""
      почта подтверждена и письма включены; без каналов событие всё равно пишется (машина становится
      известной, и после включения канала не придёт пачка старого);
   2. Telegram - сразу: одно сообщение на поиск (до MAX_LINES лотов и «…и ещё N», кнопка открывает мини-апп с этим поиском) и одно на
-     избранное. 403 / «chat not found» - пользователь заблокировал бота: Telegram ему больше не шлём,
-     пока он снова не разрешит сообщения в мини-аппе. 429 или нет связи с релеем - стоп до следующего
+     избранное. 403 / «chat not found» - пользователь заблокировал бота: Telegram ему больше не шлём
+     (tg_blocked_at, текст отказа - tg_blocked_reason), пока не узнаем, что бот снова может писать (см.
+     «Отметка "бот заблокирован"» ниже). 429 или нет связи с релеем - стоп до следующего
      прохода (события ждут, но не дольше TG_TTL_HOURS). Таймаут ответа - сообщение, возможно, ушло:
      считаем отправленным (лучше пропустить, чем прислать дважды);
   3. письмо - раз в день после DIGEST_HOUR: всё новое по поискам и избранному за сутки одним письмом,
@@ -36,6 +37,19 @@ r"""
 Перерыв. Если пользователь не проходил проверку дольше REBASELINE_HOURS (кончался Pro, функцию
 выключали) - вместо событий его поиски заново отмечают все подходящие машины известными: после
 продления не придёт пачка всего, что появилось за перерыв.
+
+Отметка «бот заблокирован» снимается сама, как только бот снова может писать (решение владельца
+05.11.2026; до этого она оставалась навсегда, и владелец неделю не получал уведомлений, хотя бот давно мог
+ему писать):
+  - человек открыл мини-апп, и Telegram в подписанном initData говорит, что бот может ему писать
+    (allows_write_to_pm) - note_write_allowed из main.current_user, на любом запросе;
+  - раз в сутки (PROBE_HOURS) проход проверяет заблокированных, у кого Telegram включён и есть Pro,
+    вызовом sendChatAction (recheck_blocked): сообщения нет, только «печатает…» на пару секунд в чате с
+    ботом - и только у того, кто бота разблокировал. Так отметка снимается, даже если человек не
+    открывает приложение;
+  - человек сам включил переключатель Telegram во вкладке «Поиски» (set_tg).
+Выключенный самим человеком Telegram (tg = 0) это не включает. События, созданные, пока бот был
+заблокирован, остаются без канала: после разблокировки не придёт пачка старого.
 
 Разрешение писать. Бот может написать человеку первым, только если тот запускал бота или разрешил это
 в мини-аппе (requestWriteAccess). Кто пришёл по прямой ссылке t.me/<бот>?startapp=... (подарок автора
@@ -69,6 +83,7 @@ CONFIRM_DAYS = 3
 SEND_PAUSE_SECONDS = 0.1               # между сообщениями (лимиты Telegram)
 WRITE_ASK_MAX = 2                      # окно «Разрешите боту писать» - не больше двух раз
 WRITE_ASK_PAUSE_DAYS = 14              # второй раз - не раньше, чем через 14 дней после первого
+PROBE_HOURS = 24                       # заблокировавших бота проверяем не чаще раза в сутки
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[^@\s]{2,}$")
 
 SCHEMA = """
@@ -76,6 +91,8 @@ CREATE TABLE IF NOT EXISTS notify_settings (
     telegram_id        INTEGER PRIMARY KEY,
     tg                 INTEGER NOT NULL DEFAULT 0,  -- бот может писать (разрешили в мини-аппе)
     tg_blocked_at      TEXT,                        -- Telegram ответил 403: бот заблокирован
+    tg_blocked_reason  TEXT,                        -- текст последнего отказа Telegram (для разбора)
+    tg_probe_at        TEXT,                        -- последняя проверка, не разблокирован ли бот
     email              TEXT,
     email_verified_at  TEXT,
     email_on           INTEGER NOT NULL DEFAULT 0,
@@ -132,6 +149,9 @@ def conn():
                 c.execute("ALTER TABLE notify_settings ADD COLUMN write_asks INTEGER NOT NULL DEFAULT 0")
             if "write_asked_at" not in have:
                 c.execute("ALTER TABLE notify_settings ADD COLUMN write_asked_at TEXT")
+            for col in ("tg_blocked_reason", "tg_probe_at"):  # базы до 05.11.2026
+                if col not in have:
+                    c.execute(f"ALTER TABLE notify_settings ADD COLUMN {col} TEXT")
             c.commit()
         _schema_ready = True
     return c
@@ -182,6 +202,62 @@ def _upsert(telegram_id, now_iso, **fields):
 def set_tg(telegram_id, allowed, now_iso):
     """Мини-апп сообщил итог requestWriteAccess (или пользователь выключил Telegram у себя)."""
     _upsert(telegram_id, now_iso, tg=int(bool(allowed)), tg_blocked_at=None)
+
+
+def _blocked_error(e):
+    """Отказ Telegram значит «бот не может писать этому человеку»: заблокировал бота или ни разу его не
+    запускал и не разрешал писать."""
+    return e.error_code == 403 or (e.error_code == 400 and "chat not found" in str(e).lower())
+
+
+def _unblock(telegram_id, now_iso, why):
+    _upsert(telegram_id, now_iso, tg_blocked_at=None)
+    print(f"[уведомления] {why} - отметка «бот заблокирован» снята (пользователь {telegram_id})", flush=True)
+
+
+def note_write_allowed(telegram_id, now_iso):
+    """Telegram сказал при открытии мини-аппа, что бот может писать человеку (allows_write_to_pm в initData):
+    отметка «бот заблокирован» больше не верна. Включён ли Telegram (tg), не трогаем. -> сняли ли."""
+    r = _settings_row(telegram_id)
+    if not r or not r["tg_blocked_at"]:
+        return False
+    _unblock(telegram_id, now_iso, "Telegram разрешает боту писать (мини-апп открыт)")
+    return True
+
+
+def _probe_tg(chat_id):
+    """Может ли бот писать человеку - без сообщения (у разблокировавшего - «печатает…» на пару секунд)."""
+    telegram.call("sendChatAction", chat_id=chat_id, action="typing")
+
+
+def recheck_blocked(now=None, probe=_probe_tg):
+    """Заблокировавшие бота (с включённым Telegram и Pro), кого не проверяли PROBE_HOURS: не разблокировали
+    ли. -> {"checked": N, "unblocked": N}."""
+    now = now or lots.now_msk()
+    now_iso = _iso(now)
+    since = _iso(now - datetime.timedelta(hours=PROBE_HOURS))
+    rows = conn().execute("SELECT telegram_id FROM notify_settings WHERE tg = 1 AND tg_blocked_at IS NOT NULL "
+                          "AND (tg_probe_at IS NULL OR tg_probe_at < ?)", (since,)).fetchall()
+    stats = {"checked": 0, "unblocked": 0}
+    for r in rows:
+        tid = r[0]
+        if not _eligible(tid):
+            continue
+        try:
+            probe(tid)
+        except telegram.TelegramError as e:
+            if e.error_code is None or e.error_code == 429:
+                break  # нет связи с релеем или лимит - проверим в следующий проход
+            _upsert(tid, now_iso, tg_probe_at=now_iso, tg_blocked_reason=str(e)[:300])
+            stats["checked"] += 1
+            if not _blocked_error(e):
+                print(f"[уведомления] проверка, может ли бот писать, - неожиданный ответ Telegram: {e}", flush=True)
+            continue
+        _upsert(tid, now_iso, tg_probe_at=now_iso)
+        _unblock(tid, now_iso, "проверка: бот снова может писать")
+        stats["checked"] += 1
+        stats["unblocked"] += 1
+    return stats
 
 
 def write_ask_due(telegram_id, now=None):
@@ -542,8 +618,10 @@ def deliver_tg(now=None, send=_send_tg):
                 send(tid, text, button, url)
             except telegram.TelegramError as e:
                 desc = str(e).lower()
-                if e.error_code == 403 or (e.error_code == 400 and "chat not found" in desc):
-                    _upsert(tid, now_iso, tg_blocked_at=now_iso)  # бот заблокирован - больше не пишем
+                if _blocked_error(e):
+                    # бот заблокирован - не пишем, пока не узнаем, что снова можно (recheck_blocked и др.)
+                    _upsert(tid, now_iso, tg_blocked_at=now_iso, tg_blocked_reason=str(e)[:300], tg_probe_at=now_iso)
+                    print(f"[уведомления] Telegram не даёт писать пользователю {tid}: {e}", flush=True)
                     _mark([x["id"] for x in evs], "tg", "failed", now_iso)
                     stats["failed"] += 1
                     break
@@ -629,7 +707,9 @@ def run_pass(now=None):
         return None
     with _pass_lock:
         now = now or lots.now_msk()
+        unblocked = recheck_blocked(now)["unblocked"]  # до событий: разблокировавшим они уже придут
         out = detect(now)
+        out["unblocked"] = unblocked
         out["tg"] = deliver_tg(now)
         out["email"] = deliver_email(now)
         return out
@@ -657,7 +737,7 @@ def _loop():
         _kick.clear()
         try:
             out = run_pass()
-            if out and (out["search"] or out["fav"] or out["tg"]["sent"] or out["email"]):
+            if out and (out["search"] or out["fav"] or out["tg"]["sent"] or out["email"] or out["unblocked"]):
                 print(f"[уведомления] {out}", flush=True)
         except Exception as e:  # поток не должен умирать из-за одного прохода
             print(f"[уведомления] проход упал: {type(e).__name__}: {e}", flush=True)
