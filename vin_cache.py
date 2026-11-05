@@ -192,7 +192,7 @@ class VinCache:
         self._dirty = set()
         if self.server:
             try:
-                sheet_count = len(self.rows)
+                sheet_count = sum(len(v) == 17 for v in self.rows)  # без старого мусора "URL:..."
                 self.rows = server_load()
                 if sheet_count > len(self.rows) + 10:
                     print(f"  справочник: в листе {sheet_count} VIN, на сервере {len(self.rows)}")
