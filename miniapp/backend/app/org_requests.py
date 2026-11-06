@@ -287,7 +287,38 @@ def _send_letter(to_email, subject, text, token, in_reply_to=None, send=mailer.s
     to = to_email
     if test_to():
         to, subject = test_to(), f"[тест -> {to_email}] {subject}"
-    return message_id if send(to, subject, text, headers=headers) else None
+    if not send(to, subject, text, headers=headers):
+        return None
+    _copy_to_sent(to, subject, text, headers)
+    return message_id
+
+
+def _copy_to_sent(to, subject, text, headers):
+    """Копия письма - в «Отправленные» ящика ответов: письма уходят через Postbox, а не через ящик, и без копии
+    в почте alina@ не видно, что и кому писали (переписка с организатором - одной цепочкой). Не вышло - не беда."""
+    if not imap_configured():
+        return
+    from email.message import EmailMessage
+    from email.utils import formatdate
+    msg = EmailMessage()
+    for name, value in headers.items():
+        msg[name] = value
+    msg["To"], msg["Subject"], msg["Date"] = to, subject, formatdate(localtime=True)
+    msg.set_content(text)
+    try:
+        box = imaplib.IMAP4_SSL(os.environ["HONESTLOT_ORG_IMAP_HOST"], 993, timeout=30)
+        try:
+            box.login(os.environ["HONESTLOT_ORG_IMAP_USER"], os.environ["HONESTLOT_ORG_IMAP_PASSWORD"])
+            folder = "Sent"
+            for line in box.list()[1] or []:
+                line = line.decode(errors="replace")
+                if r"\Sent" in line:
+                    folder = line.rsplit(' "/" ', 1)[-1].strip().strip('"')
+            box.append(folder, r"\Seen", imaplib.Time2Internaldate(time.time()), msg.as_bytes())
+        finally:
+            box.logout()
+    except (OSError, imaplib.IMAP4.error) as e:
+        print(f"[запросы организатору] копия письма в «Отправленные» не легла: {e}", flush=True)
 
 
 # ---------- запрос с экрана лота ----------
