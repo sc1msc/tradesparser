@@ -1385,7 +1385,7 @@ function askBlock(lot) {
   // ответ организатора: с Pro - целиком (телефоны, фото), без Pro сервер его не отдаёт - заглушка
   const answerBlock = (ans) => {
     if (!ans.text && !(ans.photos || []).length) {
-      return [h("div", {}, `Организатор ответил${ans.at ? " " + dShort(ans.at) : ""}: где стоит машина и кому звонить для осмотра.`),
+      return [h("div", {}, `Организатор ответил${ans.at ? " " + dateFmt(ans.at, { day: "numeric", month: "long" }) : ""}`),
         h("button", { class: "btn", onclick: () => showPaywall("ask") }, "Доступно с Pro")];
     }
     const photos = ans.photos || [];
