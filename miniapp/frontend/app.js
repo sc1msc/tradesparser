@@ -1353,6 +1353,17 @@ function phoneButtons(text) {
       navigator.clipboard && navigator.clipboard.writeText(p).then(() => toast("Телефон скопирован"), () => {});
     } }, "Скопировать")));
 }
+// Когда уйдёт письмо из очереди (send_at с сервера): в рабочее время - в ближайшие минуты, иначе - утром
+// ближайшего буднего дня (ночью и в выходные организаторам не пишем)
+function sendWhen(iso) {
+  const at = iso ? new Date(iso) : null;
+  if (!at || at - Date.now() < 20 * 60 * 1000) return "Письмо уйдёт организатору в ближайшие минуты";
+  const msk = (d) => new Date(d.getTime() + (d.getTimezoneOffset() + 180) * 60000);  // дата по Москве
+  const a = msk(at), n = msk(new Date());
+  const days = Math.round((Date.UTC(a.getFullYear(), a.getMonth(), a.getDate()) - Date.UTC(n.getFullYear(), n.getMonth(), n.getDate())) / 86400000);
+  const when = days === 0 ? "сегодня" : days === 1 ? "завтра" : ["в воскресенье", "в понедельник", "во вторник", "в среду", "в четверг", "в пятницу", "в субботу"][a.getDay()];
+  return `Письмо уйдёт организатору ${when} в ${a.getHours()}:00 — ночью и в выходные организаторам не пишем`;
+}
 function askBlock(lot) {
   const a = lot.ask;
   if (!a || (a.state === "none" && !a.can_ask)) return null;  // функция выключена или у лота нет почты организатора
@@ -1386,7 +1397,7 @@ function askBlock(lot) {
     if (st.state === "waiting") {
       fill(title(),
         h("div", {}, st.sent ? `Написали организатору ${dShort(st.asked_at)}. Обычно отвечают за 1–3 дня`
-          : "Письмо уйдёт организатору в рабочее время — по будням с 9 до 18"),
+          : sendWhen(st.send_at)),
         st.waiting > 1 ? h("div", { class: "sub" }, `Ответа ждут ${st.waiting} чел.`) : null,
         st.i_wait ? h("div", { class: "sub" }, "Пришлём ответ в бот, лот — в избранном")
           : h("button", { class: "btn ghost", onclick: () => send(st.asked || []) }, "Сообщить, когда ответят"));

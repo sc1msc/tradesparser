@@ -353,6 +353,8 @@ def state_for(telegram_id, lot_id, now=None):
         ids = {w[0] for w in waiters}
         out.update(state="waiting", asked_at=row["sent_at"] or row["created_at"], sent=bool(row["sent_at"]),
                    waiting=len(ids), i_wait=telegram_id in ids, asked=json.loads(row["questions"]))
+        if not row["sent_at"]:
+            out["send_at"] = _iso(next_send_time(now))  # когда уйдёт письмо: «в ближайшие минуты» или «завтра в 9:00»
     else:
         lot = lots.get(lot_id)
         deadline = lots.current_state(lot, now)["deadline"] if lot else None
@@ -410,6 +412,18 @@ def ask(telegram_id, lot_id, keys, now=None):
 def _working_time(now):
     local = now.astimezone(lots.MSK)
     return local.weekday() < 5 and SEND_FROM_HOUR <= local.hour < SEND_TO_HOUR
+
+
+def next_send_time(now):
+    """Когда уйдёт письмо из очереди: сейчас (рабочее время или тестовый режим) или в SEND_FROM_HOUR ближайшего
+    буднего дня (ночью и в выходные организаторам не пишем: письмо в три часа ночи выглядит как рассылка робота)."""
+    if test_to() or _working_time(now):
+        return now
+    local = now.astimezone(lots.MSK)
+    day = local.date() + datetime.timedelta(days=0 if local.hour < SEND_FROM_HOUR else 1)
+    while day.weekday() >= 5:
+        day += datetime.timedelta(days=1)
+    return datetime.datetime(day.year, day.month, day.day, SEND_FROM_HOUR, tzinfo=lots.MSK)
 
 
 def _workdays_between(start, end):
