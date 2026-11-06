@@ -313,8 +313,8 @@ docker compose exec api python -m app.broadcast stats broadcasts/2026-10-29-roll
   Автоответы и недоставка — не ответ. Новый ответ — администратору в бот уведомлений со ссылкой «Опубликовать»; публикация — сообщение в бот всем,
   кто ждёт.
 - Настройки (`.env`): `HONESTLOT_ORG_REQUESTS` (кому видно: `all` / id / `@ник`), `HONESTLOT_ORG_FROM`,
-  `HONESTLOT_ORG_TEST_TO` (тестовый режим: все письма — на этот адрес, тема «[тест -> адрес организатора] …», в любое
-  время), `HONESTLOT_ORG_IMAP_HOST/USER/PASSWORD` (ящик ответов), `HONESTLOT_ORG_MODERATE` (`0` — без проверки).
+  `HONESTLOT_ORG_TEST_TO` (тестовый режим: все письма — на этот адрес, ровно как у организатора, в любое время;
+  адрес организатора — в невидимом заголовке `X-HonestLot-Organizer`), `HONESTLOT_ORG_IMAP_HOST/USER/PASSWORD` (ящик ответов), `HONESTLOT_ORG_MODERATE` (`0` — без проверки).
 - Вручную: `docker compose exec api python -m app.org_requests list | send | imap | answer <id> "текст" [фото…] |
   publish <id>` — `answer` — ответ, пришедший не в ящик (или проверка без ящика).
 

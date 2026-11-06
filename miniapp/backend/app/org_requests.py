@@ -28,8 +28,10 @@ r"""
 Настройки (miniapp/.env):
   HONESTLOT_ORG_REQUESTS   кому видна функция: all / telegram_id / @ник через запятую; пусто - выключена (API 404)
   HONESTLOT_ORG_FROM       адрес отправителя, alina@honestlot.ru (домен подписан DKIM в Postbox, как info@)
-  HONESTLOT_ORG_TEST_TO    тестовый режим: ВСЕ письма уходят на этот адрес, а не организаторам (тема -
-                           «[тест -> адрес организатора] ...»), и в любое время, не только в рабочие часы
+  HONESTLOT_ORG_TEST_TO    тестовый режим: ВСЕ письма уходят на этот адрес, а не организаторам, и в любое
+                           время, не только в рабочие часы. Письмо - ровно как у организатора (06.11.2026 владелец:
+                           пометка «[тест -> адрес]» в теме лишняя); адрес организатора - в невидимом заголовке
+                           X-HonestLot-Organizer и в «Отправленных» нет (там - тестовый адрес)
   HONESTLOT_ORG_IMAP_HOST, HONESTLOT_ORG_IMAP_USER, HONESTLOT_ORG_IMAP_PASSWORD - ящик ответов (порт 993;
                            SpaceWeb - imap.spaceweb.ru, пользователь - адрес ящика целиком)
   HONESTLOT_ORG_PLUS       1 - Reply-To с кодом письма (alina+<код>@), если почта домена принимает плюс-адреса
@@ -286,7 +288,8 @@ def _send_letter(to_email, subject, text, token, in_reply_to=None, send=mailer.s
         headers["References"] = in_reply_to
     to = to_email
     if test_to():
-        to, subject = test_to(), f"[тест -> {to_email}] {subject}"
+        to = test_to()
+        headers["X-HonestLot-Organizer"] = to_email  # кому ушло бы в рабочем режиме - видно в «Показать оригинал»
     if not send(to, subject, text, headers=headers):
         return None
     _copy_to_sent(to, subject, text, headers)
@@ -529,7 +532,7 @@ def _html_to_text(value):
 
 
 def _norm_subject(value):
-    """Тема без «Re:», «Fwd:», «[тест -> ...]» и лишних пробелов - для сравнения ответа с нашим письмом."""
+    """Тема без «Re:», «Fwd:», старой пометки «[тест -> ...]» и лишних пробелов - для сравнения ответа с письмом."""
     s = re.sub(r"\[тест -> [^\]]*\]", "", str(value or ""), flags=re.I)
     while True:
         new = re.sub(r"^\s*(re|fwd?|ответ|пересл)\s*(\[\d+\])?\s*:\s*", "", s, flags=re.I)
