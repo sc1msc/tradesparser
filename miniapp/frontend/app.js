@@ -1366,14 +1366,14 @@ function sendWhen(iso) {
 }
 function askBlock(lot) {
   const a = lot.ask;
-  if (!a || (a.state === "none" && !a.can_ask)) return null;  // функция выключена или у лота нет почты организатора
+  if (!a || (a.state === "none" && !a.can_ask && !a.answer)) return null;  // функция выключена или нет почты организатора
   const box = h("div", { class: "block ask" });
   const fill = (...items) => box.replaceChildren(...items.filter(Boolean));  // replaceChildren пишет null текстом
   const title = () => h("h3", {}, "Осмотр и вопросы организатору");
-  const send = async (keys) => {
+  const send = async () => {
     if (locked("ask")) return;
     try {
-      const st = await api(`/lots/${encodeURIComponent(lot.id)}/ask`, { method: "POST", body: JSON.stringify({ questions: keys }) });
+      const st = await api(`/lots/${encodeURIComponent(lot.id)}/ask`, { method: "POST", body: JSON.stringify({}) });
       hapticNotify("success");
       render(st);
       toast("Лот в избранном — пришлём ответ в бот");
@@ -1382,42 +1382,43 @@ function askBlock(lot) {
       toast(e.detail || "Не получилось отправить, попробуйте ещё раз");
     }
   };
+  // ответ организатора: с Pro - целиком (телефоны, фото), без Pro сервер его не отдаёт - заглушка
+  const answerBlock = (ans) => {
+    if (!ans.text && !(ans.photos || []).length) {
+      return [h("div", {}, `Организатор ответил${ans.at ? " " + dShort(ans.at) : ""}: где стоит машина и кому звонить для осмотра.`),
+        h("button", { class: "btn", onclick: () => showPaywall("ask") }, "Доступно с Pro")];
+    }
+    const photos = ans.photos || [];
+    return [ans.stale ? h("div", { class: "sub" }, `Ответ от ${dShort(ans.at)} — мог устареть`) : null,
+      h("div", { class: "ask-answer" }, ans.text || "Организатор прислал только фото"),
+      ...phoneButtons(ans.text || ""),
+      photos.length ? h("div", { class: "ask-photos" }, photos.map((p, i) =>
+        h("button", { "aria-label": "Фото из ответа", onclick: () => openViewer(photos, i) },
+          h("img", { src: p.thumb || p.full, alt: "", loading: "lazy" })))) : null];
+  };
   const render = (st) => {
-    if (st.state === "answered") {
-      const ans = st.answer || {};
-      const photos = ans.photos || [];
-      fill(h("h3", {}, "Ответ организатора", ans.at ? ` · ${dShort(ans.at)}` : ""),
-        h("div", { class: "ask-answer" }, ans.text || "Организатор прислал только фото"),
-        ...phoneButtons(ans.text || ""),
-        photos.length ? h("div", { class: "ask-photos" }, photos.map((p, i) =>
-          h("button", { "aria-label": "Фото из ответа", onclick: () => openViewer(photos, i) },
-            h("img", { src: p.thumb || p.full, alt: "", loading: "lazy" })))) : null);
+    const ans = st.answer;
+    if (st.state === "answered" && ans) {
+      fill(h("h3", {}, "Ответ организатора", ans.at ? ` · ${dShort(ans.at)}` : ""), ...answerBlock(ans));
       return;
     }
+    const old = ans ? answerBlock(ans) : [];  // старый ответ (больше 30 дней) - показываем, но можно спросить заново
     if (st.state === "waiting") {
       fill(title(),
-        h("div", {}, st.sent ? `Написали организатору ${dShort(st.asked_at)}. Обычно отвечают за 1–3 дня`
-          : sendWhen(st.send_at)),
+        h("div", {}, st.sent ? `Написали организатору ${dShort(st.asked_at)}. Обычно отвечают за 1–3 дня` : sendWhen(st.send_at)),
         st.waiting > 1 ? h("div", { class: "sub" }, `Ответа ждут ${st.waiting} чел.`) : null,
         st.i_wait ? h("div", { class: "sub" }, "Пришлём ответ в бот, лот — в избранном")
-          : h("button", { class: "btn ghost", onclick: () => send(st.asked || []) }, "Сообщить, когда ответят"));
+          : h("button", { class: "btn ghost", onclick: send }, st.pro === false ? "Ответ — с Pro" : "Сообщить, когда ответят"),
+        ...old);
       return;
     }
     if (st.late) {
-      fill(title(), h("div", { class: "sub" }, "До конца приёма заявок меньше суток — организатор уже не успеет ответить."));
+      fill(title(), h("div", { class: "sub" }, "До конца приёма заявок меньше суток — организатор уже не успеет ответить."), ...old);
       return;
     }
-    const checks = st.questions.map((q) => {
-      const input = h("input", { type: "checkbox" });
-      input.checked = q.default;
-      return { key: q.key, input, row: h("label", { class: "ask-q" }, input, h("span", {}, q.label)) };
-    });
-    fill(title(), ...checks.map((c) => c.row),
-      h("button", { class: "btn", onclick: () => {
-        const keys = checks.filter((c) => c.input.checked).map((c) => c.key);
-        if (!keys.length) return toast("Отметьте хотя бы один вопрос");
-        send(keys);
-      } }, "Спросить организатора"),
+    fill(title(), ...old,
+      h("div", { class: "sub" }, `Спросим: ${st.questions.map((q) => q[0].toLowerCase() + q.slice(1).replace(/\?$/, "")).join("; ")}.`),
+      h("button", { class: "btn", onclick: send }, ans ? "Спросить заново" : "Спросить организатора"),
       h("div", { class: "sub" }, "Напишем организатору от HonestLot. Ответ появится здесь, пришлём уведомление в бот"));
   };
   render(a);
@@ -1868,7 +1869,7 @@ const PAYWALL = {
   favs: ["Избранное — в подписке Pro", "Сохраняйте лоты и следите за итогами торгов и перевыставлением машин."],
   searches: ["Сохранённые поиски — в подписке Pro", "Сохраните поиск — и бот напишет, как только появится подходящая машина."],
   dtp: ["История ДТП — в подписке Pro", "Даты, места и схемы повреждений из ДТП машины — чтобы понимать, куда был удар."],
-  ask: ["Вопросы организатору — в подписке Pro", "Спросим у организатора, где стоит машина, кому звонить для осмотра, есть ли ключи и ПТС, — ответ придёт сюда и в бот."],
+  ask: ["Ответы организаторов — в подписке Pro", "Спросим у организатора, где стоит машина, кому звонить для осмотра, есть ли ключи и ПТС, — ответ с телефоном придёт сюда и в бот."],
 };
 function showPaywall(kind) {
   haptic();

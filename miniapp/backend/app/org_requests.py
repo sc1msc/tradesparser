@@ -60,8 +60,10 @@ QUESTIONS = {  # ключ: (подпись на экране, строка пи�
     "photos": ("Пришлите фото машины", "Если есть фото машины — пришлёте?"),
     "running": ("На ходу ли машина", "Машина на ходу?"),
 }
-DEFAULT_QUESTIONS = ("place", "docs", "photos")
+# Типовой запрос - всё сразу, без галочек (владелец 06.11.2026: «достаточно отправлять типовой запрос»)
+DEFAULT_QUESTIONS = ("place", "docs", "photos", "running")
 REPEAT_DAYS = 14
+ANSWER_FRESH_DAYS = 30  # ответ старше - «мог устареть», можно спросить заново (владелец 06.11.2026)
 MAX_LETTERS_PER_ADDRESS_DAY = 3
 MAX_LOTS_PER_LETTER = 5
 MAX_REQUESTS_PER_USER_DAY = 5
@@ -331,13 +333,23 @@ def _latest(lot_id):
 
 
 def _active(row, now):
-    """Запрос ещё «в силе»: ждёт отправки, отправлен недавно или на него ответили (ответ показываем всегда)."""
+    """Запрос ещё «в силе» (новое письмо не нужно): ждёт отправки, отправлен меньше REPEAT_DAYS назад или на него
+    ответили меньше ANSWER_FRESH_DAYS назад (ответ на проверке у владельца - тоже в силе)."""
     if row is None or row["status"] == "bounced":
         return False
-    if row["status"] in ("queued", "answered"):
+    if row["status"] == "queued":
         return True
+    if row["status"] == "answered":
+        answered = _dt(row["answered_at"])
+        return answered is None or now - answered < datetime.timedelta(days=ANSWER_FRESH_DAYS)
     sent = _dt(row["sent_at"]) or _dt(row["created_at"])
     return sent is not None and now - sent < datetime.timedelta(days=REPEAT_DAYS)
+
+
+def _published(lot_id):
+    """Последний опубликованный ответ по лоту (может быть старше последнего запроса)."""
+    return conn().execute("SELECT * FROM org_requests WHERE lot_id = ? AND published_at IS NOT NULL ORDER BY id DESC "
+                          "LIMIT 1", (str(lot_id),)).fetchone()
 
 
 def state_for(telegram_id, lot_id, now=None):
@@ -346,12 +358,21 @@ def state_for(telegram_id, lot_id, now=None):
         return None
     now = now or _now()
     row = _latest(lot_id)
-    out = {"questions": [{"key": k, "label": v[0], "default": k in DEFAULT_QUESTIONS} for k, v in QUESTIONS.items()],
-           "can_ask": contact(lot_id) is not None, "state": "none"}
-    if row is not None and row["published_at"]:
-        out.update(state="answered", answer={"text": clean_answer(row["answer_text"]), "at": row["answered_at"],
-                                            "photos": json.loads(row["answer_photos"] or "[]")})
-    elif _active(row, now):
+    pro = can_ask(telegram_id)
+    out = {"questions": [QUESTIONS[k][0] for k in DEFAULT_QUESTIONS], "can_ask": contact(lot_id) is not None,
+           "state": "none", "pro": pro}
+    pub = _published(lot_id)
+    if pub is not None:
+        answered = _dt(pub["answered_at"])
+        stale = answered is not None and now - answered >= datetime.timedelta(days=ANSWER_FRESH_DAYS)
+        # ответ (телефон человека, который показывает машину) - только Pro: без Pro сервер его не отдаёт вовсе
+        out["answer"] = {"at": pub["answered_at"], "stale": stale}
+        if pro:
+            out["answer"].update(text=clean_answer(pub["answer_text"]), photos=json.loads(pub["answer_photos"] or "[]"))
+        if not stale:
+            out["state"] = "answered"
+            return out
+    if _active(row, now):
         waiters = conn().execute("SELECT telegram_id FROM org_request_waiters WHERE request_id = ?", (row["id"],)).fetchall()
         ids = {w[0] for w in waiters}
         out.update(state="waiting", asked_at=row["sent_at"] or row["created_at"], sent=bool(row["sent_at"]),
@@ -377,7 +398,7 @@ def ask(telegram_id, lot_id, keys, now=None):
     lot = lots.get(lot_id)
     if lot is None:
         raise AskError("лот не найден")
-    keys = [k for k in QUESTIONS if k in set(keys or [])] or list(DEFAULT_QUESTIONS)
+    keys = list(DEFAULT_QUESTIONS)  # типовой запрос: вопросы с экрана больше не выбираются (06.11.2026)
     row = _latest(lot_id)
     now_iso = _iso(now)
     with db._lock:
