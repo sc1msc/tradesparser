@@ -16,8 +16,10 @@ r"""
     площадке, чтобы организатор его узнал. Ссылки «не присылать запросы» нет (владелец: отвечать по осмотру -
     обязанность организатора, п. 9 ст. 110 закона о банкротстве; в письме об этом не пишем). Нет ответа
     REMIND_WORKDAYS рабочих дня - одно короткое напоминание в той же переписке.
-  - Ответ: Reply-To - alina+<код письма>@домен (плюс-адрес), ответ находится по коду или по In-Reply-To. Ящик
-    читается по IMAP (imap_pass) раз в PASS_MINUTES. Автоответы и недоставка - отметкой, не ответом. Фото и PDF из
+  - Ответ: ящик alina@honestlot.ru на почте домена (SpaceWeb, как info@), читается по IMAP (imap_pass) раз в
+    PASS_MINUTES. Ответ находится по заголовкам переписки (In-Reply-To / References - их ставит кнопка «Ответить»
+    любой почты), иначе - по отправителю (тот, кому писали) и теме письма. Плюс-адрес alina+<код>@ в Reply-To -
+    только с HONESTLOT_ORG_PLUS=1: SpaceWeb такие адреса может не принимать, и ответы терялись бы. Автоответы и недоставка - отметкой, не ответом. Фото и PDF из
     ответа - в хранилище docphotos (как документы ЦДТ); лоту без своих фото они идут в галерею (lots._photo_sets).
   - Модерация (HONESTLOT_ORG_MODERATE=1, по умолчанию; владелец 05.11: первую неделю): новый ответ - администратору
     в бот уведомлений со ссылкой «Опубликовать» (подписана, GET /api/org-requests/<id>/publish?sig=...). Без
@@ -28,7 +30,9 @@ r"""
   HONESTLOT_ORG_FROM       адрес отправителя, alina@honestlot.ru (домен подписан DKIM в Postbox, как info@)
   HONESTLOT_ORG_TEST_TO    тестовый режим: ВСЕ письма уходят на этот адрес, а не организаторам (тема -
                            «[тест -> адрес организатора] ...»), и в любое время, не только в рабочие часы
-  HONESTLOT_ORG_IMAP_HOST, HONESTLOT_ORG_IMAP_USER, HONESTLOT_ORG_IMAP_PASSWORD - ящик ответов (порт 993)
+  HONESTLOT_ORG_IMAP_HOST, HONESTLOT_ORG_IMAP_USER, HONESTLOT_ORG_IMAP_PASSWORD - ящик ответов (порт 993;
+                           SpaceWeb - imap.spaceweb.ru, пользователь - адрес ящика целиком)
+  HONESTLOT_ORG_PLUS       1 - Reply-To с кодом письма (alina+<код>@), если почта домена принимает плюс-адреса
   HONESTLOT_ORG_MODERATE   0 - публиковать ответы без проверки
 Вручную (на сервере): python -m app.org_requests list | send | imap | answer <id> <текст> [фото...] | publish <id>
 """
@@ -266,6 +270,8 @@ def _sender():
 
 
 def _reply_to(token):
+    if os.environ.get("HONESTLOT_ORG_PLUS", "").strip() != "1":
+        return _sender()
     local, _, domain = _sender().partition("@")
     return f"{local}+{token}@{domain}"
 
@@ -477,12 +483,32 @@ def _html_to_text(value):
     return html_mod.unescape(re.sub(r"<[^>]+>", "", value))
 
 
-def _requests_of_letter(token=None, message_ids=()):
+def _norm_subject(value):
+    """Тема без «Re:», «Fwd:», «[тест -> ...]» и лишних пробелов - для сравнения ответа с нашим письмом."""
+    s = re.sub(r"\[тест -> [^\]]*\]", "", str(value or ""), flags=re.I)
+    while True:
+        new = re.sub(r"^\s*(re|fwd?|ответ|пересл)\s*(\[\d+\])?\s*:\s*", "", s, flags=re.I)
+        if new == s:
+            break
+        s = new
+    return " ".join(s.split()).lower()
+
+
+def _requests_of_letter(token=None, message_ids=(), sender=None, subject=None):
+    """Запросы, на которые отвечает письмо: по коду из плюс-адреса, по заголовкам переписки, иначе - самое
+    свежее наше письмо этому отправителю с той же темой (почта, которая теряет заголовки)."""
     c = conn()
     row = c.execute("SELECT request_ids FROM org_letters WHERE token = ?", (token,)).fetchone() if token else None
     for mid in message_ids:
         if row is None:
             row = c.execute("SELECT request_ids FROM org_letters WHERE message_id = ?", (mid,)).fetchone()
+    if row is None and sender and subject:
+        want = _norm_subject(subject)
+        to = test_to() or sender  # в тестовом режиме все письма ушли на тестовый адрес
+        for r in c.execute("SELECT request_ids, subject, to_email FROM org_letters ORDER BY sent_at DESC LIMIT 500"):
+            if _norm_subject(r["subject"]) == want and (r["to_email"] == sender or test_to() and to == sender):
+                row = r
+                break
     return json.loads(row[0]) if row else []
 
 
@@ -579,7 +605,8 @@ def handle_message(raw, now=None, send_admin=None):
     to = " ".join(str(msg.get(h) or "") for h in ("To", "Delivered-To", "X-Original-To", "Cc"))
     m = re.search(r"\+([0-9a-f]{10})@", to)
     refs = re.findall(r"<[^>]+>", f"{msg.get('In-Reply-To') or ''} {msg.get('References') or ''}")
-    ids = _requests_of_letter(m.group(1) if m else None, refs)
+    sender = parseaddr(msg.get("From") or "")[1].lower()
+    ids = _requests_of_letter(m.group(1) if m else None, refs, sender, msg.get("Subject"))
     if not ids:
         return "unknown"
     if _is_bounce(msg):
