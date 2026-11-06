@@ -349,7 +349,7 @@ def state_for(telegram_id, lot_id, now=None):
     out = {"questions": [{"key": k, "label": v[0], "default": k in DEFAULT_QUESTIONS} for k, v in QUESTIONS.items()],
            "can_ask": contact(lot_id) is not None, "state": "none"}
     if row is not None and row["published_at"]:
-        out.update(state="answered", answer={"text": row["answer_text"] or "", "at": row["answered_at"],
+        out.update(state="answered", answer={"text": clean_answer(row["answer_text"]), "at": row["answered_at"],
                                             "photos": json.loads(row["answer_photos"] or "[]")})
     elif _active(row, now):
         waiters = conn().execute("SELECT telegram_id FROM org_request_waiters WHERE request_id = ?", (row["id"],)).fetchall()
@@ -510,9 +510,12 @@ def _mark(request_id, **fields):
 # ---------- ответ ----------
 
 _QUOTE_START = re.compile(
-    r"^\s*(>|-{2,}\s*(Original Message|Исходное сообщение|Пересылаемое сообщение)|"
-    r"(От|From|Отправлено|Sent):\s|.{0,120}(писал|написал|написала|wrote)\s*\(?а?\)?:\s*$|"
-    r".{0,160}<[^<>\s]+@[^<>\s]+>\s*:\s*$)", re.I)  # mail.ru, Gmail: «чт, 5 нояб. 2026 г. в 18:00, Алина <a@b>:»
+    r"^\s*(>|-{2,}\s*(Original Message|Исходное сообщение|Пересылаемое сообщение)|-{4,}\s*$|_{4,}\s*$|"
+    r"(От|From|Отправлено|Sent|Кому|To|Тема|Subject|Дата|Date):\s|"
+    r".{0,120}(писал|написал|написала|wrote)\s*\(?а?\)?:\s*$|"
+    r".{0,160}<[^<>\s]+@[^<>\s]+>\s*:\s*$)", re.I)
+# ^ mail.ru, Gmail: «чт, 5 нояб. 2026 г. в 18:00, Алина <a@b>:»; Яндекс: строка из дефисов, потом «Кому: …», «Тема: …»;
+#   Outlook: строка из подчёркиваний, потом «От: …»
 
 
 def clean_answer(text):
@@ -610,7 +613,7 @@ def publish(request_id, now=None, send=None):
         if not notify.settings(tid)["tg"]:
             continue
         name = car_line(lot, {}) if lot else "лоту"
-        text = f"Организатор ответил по {name}:\n\n«{(r['answer_text'] or '')[:300]}»"
+        text = f"Организатор ответил по {name}:\n\n«{clean_answer(r['answer_text'])[:300]}»"
         try:
             (send or notify._send_tg)(tid, text, "Открыть лот", notify.app_link(lot=r["lot_id"]))
         except telegram.TelegramError as e:
