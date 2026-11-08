@@ -240,7 +240,7 @@ def _photo_line():
     except (requests.RequestException, ValueError) as e:
         return f"Фото: счётчик недоступен ({str(e)[:80]})."
     return (f"Фото в ленте: без водяных знаков {ph.get('original', 0)}, со знаком площадки {ph.get('platform', 0)}, "
-            f"с агрегатора {ph.get('aggregator', 0)}, без фото {ph.get('none', 0)}.")
+            f"с агрегатора {ph.get('aggregator', 0)}, из отчёта по VIN {ph.get('report', 0)}, без фото {ph.get('none', 0)}.")
 
 
 def run_auto():

@@ -30,7 +30,8 @@ API мини-аппа honestlot (FastAPI) + раздача статики фро
                                    через бота уведомлений (с ПК Telegram без VPN закрыт)
   GET    /img?u=<адрес>          - фото площадки, которая не пускает зарубежные адреса (МЭТС), через
                                    наш сервер (imgproxy.py); только разрешённые адреса
-  GET    /api/stats/photos       - (ключ импорта) сколько лотов ленты с какими фото (сводка с ПК)
+  GET    /api/stats/photos       - (ключ импорта) сколько лотов ленты с какими фото (сводка с ПК; report - фото
+                                   из отчёта по VIN, autoteka.py)
   GET    /api/stats/users        - (ключ импорта) удержание и кому бот может писать (сводка с ПК, с 06.11.2026)
   GET    /api/etp-lots           - (ключ импорта) лоты, которые сервер сам собрал с площадок
                                    (etp_collect.py) - ПК дописывает новые в лист lots
@@ -78,8 +79,8 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import (agg_collect, auth, backup, billing, cars, db, docphotos, etp_collect, imgproxy, lots, notify,
-               org_requests, searches, site, source_lots, stats, status_refresh, watchdog)
+from . import (agg_collect, auth, autoteka, backup, billing, cars, db, docphotos, etp_collect, imgproxy, lots,
+               notify, org_requests, searches, site, source_lots, stats, status_refresh, watchdog)
 
 FRONTEND_DIR = os.environ.get("HONESTLOT_FRONTEND_DIR") or os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "frontend"
@@ -96,6 +97,7 @@ async def lifespan(_app):
     agg_collect.start()     # новые лоты агрегатора - сервер сам, в тени (если HONESTLOT_AGG_COLLECT=1)
     notify.start()          # уведомления по сохранённым поискам и избранному (если включены)
     org_requests.start()    # запросы организаторам торгов: письма и ответы (если HONESTLOT_ORG_REQUESTS)
+    autoteka.start()        # характеристики и фото по VIN из отчёта (выключить: HONESTLOT_AUTOTEKA=0)
     yield
 
 

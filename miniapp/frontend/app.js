@@ -320,13 +320,17 @@ function priceChange(price, prev) {
 // Превью в ленте с запасными вариантами (с 16.10.2026): фото площадки, не открылось (площадка
 // закрыла доступ, у пользователя VPN) - следующее (photo_alts, обычно фото агрегатора), не открылось
 // ничего - «Нет фото», а не пустой квадрат.
+// photo_note - «Фото из отчёта» (с 08.11.2026): снимок из прошлого объявления о продаже машины, когда других
+// фото нет (lots._report_photos) - подпись на превью и в галерее, машина сейчас может выглядеть иначе.
 function thumbBox(it) {
   const urls = [it.photo, ...(it.photo_alts || [])].filter(Boolean);
   const el = h("div", { class: "thumb" },
-    it.damaged ? h("span", { class: "warn", title: "Возможно, повреждён" }, "⚠") : null);
+    it.damaged ? h("span", { class: "warn", title: "Возможно, повреждён" }, "⚠") : null,
+    it.photo_note ? h("span", { class: "photonote" }, it.photo_note) : null);
   const noPhoto = () => {
     el.classList.add("nophoto");
     el.style.backgroundImage = "";
+    el.querySelectorAll(".photonote").forEach((x) => x.remove());
     el.prepend(icon("car"), h("span", { class: "nophoto-t" }, "Нет фото"));
   };
   const tryUrl = (i) => {
@@ -1094,7 +1098,8 @@ function gallerySet(photos, fallback, last) {
     class: "gnav " + (d < 0 ? "prev" : "next"), "aria-label": d < 0 ? "Предыдущее фото" : "Следующее фото",
     onclick: () => slides.scrollBy({ left: d * slides.clientWidth, behavior: "smooth" }),
   }, d < 0 ? "‹" : "›")) : [];
-  return h("div", { class: "gallery" }, slides, ...arrows, photos.length > 1 ? counter : null);
+  const note = photos[0] && photos[0].note ? h("div", { class: "photonote" }, photos[0].note) : null;
+  return h("div", { class: "gallery" }, slides, ...arrows, photos.length > 1 ? counter : null, note);
 }
 
 // ---------- просмотр фото на весь экран ----------
@@ -1522,8 +1527,10 @@ async function renderLot(id) {
     historyBlock,
     h("div", { class: "block" }, h("h3", {}, "Характеристики"), rows([
       ["Год", lot.year],
+      ["Поколение", lot.generation],
       ["Пробег", mileage()],
       ["Кузов", lot.body_name || (lot.body ? cap(lot.body) : null)],
+      ["Цвет", lot.color],
       ["Двигатель", engineText(lot)],
       ["Коробка", lot.transmission],
       ["Привод", lot.drive],

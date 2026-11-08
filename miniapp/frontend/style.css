@@ -105,6 +105,13 @@ input { font: inherit; color: inherit; }
   display: grid; place-items: center; color: var(--hint);
 }
 .thumb .nophoto-t { display: none; }
+/* «Фото из отчёта» (photo_note): снимок из прошлого объявления, подпись поверх фото */
+.photonote {
+  position: absolute; left: 0; right: 0; bottom: 0; padding: 2px 6px; background: rgba(0, 0, 0, .55);
+  color: #fff; font-size: 10px; line-height: 14px; text-align: center; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; pointer-events: none;
+}
+.gallery .photonote { left: 10px; right: auto; bottom: 10px; font-size: 12px; padding: 2px 8px; border-radius: 10px; }
 .thumb .warn {
   position: absolute; left: 5px; top: 5px; width: 22px; height: 22px; border-radius: 6px;
   background: rgba(0, 0, 0, .55); color: #ffc24a; font-size: 13px; display: grid; place-items: center;

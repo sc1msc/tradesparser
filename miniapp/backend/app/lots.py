@@ -499,14 +499,29 @@ def _borrow_car_photos(prepared, cars):
             lot["photo_sets"], lot["photos"], lot["_photos_from"] = donor["photo_sets"], donor["photos"], donor["lot_id"]
 
 
+def _report_photos(prepared):
+    """Лоту, у которого фото нет совсем (ни своих, ни той же машины с других лотов), - фото из отчёта по VIN
+    (autoteka.py): снимок из прошлого объявления о продаже, мог устареть. Подпись «Фото из отчёта» (note) -
+    в ленте и в галерее (решение владельца 08.11.2026: лучше, чем ничего). Наборы: копия у нас, прямая ссылка."""
+    for lot in prepared:
+        sets = (lot.get("_autoteka") or {}).get("photos")
+        if lot["photo_sets"] or not lot["car"] or not sets:
+            continue
+        lot["photo_sets"], lot["photos"], lot["_photos_report"] = sets, sets[0], True
+
+
 def photo_sources():
     """Сколько лотов ленты с какими фото (по первому фото): original - без водяных знаков,
-    platform - со знаком площадки, aggregator - копии агрегатора с его знаком, none - без фото."""
-    out = {"original": 0, "platform": 0, "aggregator": 0, "other": 0, "none": 0, "from_same_car": 0}
+    platform - со знаком площадки, aggregator - копии агрегатора с его знаком, report - фото из
+    отчёта по VIN (autoteka.py), none - без фото."""
+    out = {"original": 0, "platform": 0, "aggregator": 0, "other": 0, "report": 0, "none": 0, "from_same_car": 0}
     for lot in load():
         if not lot.get("in_source"):
             continue
         photos = lot.get("photos") or []
+        if lot.get("_photos_report"):
+            out["report"] += 1
+            continue
         out[etp_lots.photo_kind(photos[0].get("full")) if photos else "none"] += 1
         out["from_same_car"] += bool(lot.get("_photos_from"))
     return out
@@ -609,6 +624,11 @@ def _prepare(lot, models_index=None):
                 continue
             if v is not None and not _same_spec(k, v, lot.get(k)):
                 lot[k] = v
+        # Чего нет ни в оценке, ни в тексте лота, - из отчёта по VIN (autoteka.py, 08.11.2026): у него приоритет
+        # ниже всех, только пустые поля. Цвет и поколение - только оттуда.
+        for k, v in ((lot.get("_autoteka") or {}).get("specs") or {}).items():
+            if v is not None and lot.get(k) in (None, ""):
+                lot[k] = v
     if lot["kind"] == lot_metrics.LOT_MULTILOT:
         # Марка/модель у мультилота - от одной из машин (Авто.ру по первому
         # VIN: лот из 17 Solaris выходил "Hyundai Santa FE"). Показываем
@@ -667,9 +687,13 @@ def load():
         if _cache["lots"] is None:
             raw = db.all_lots()
             org = _org_answer_photos()
+            report = _autoteka_by_vin()
             for lot in raw:
                 if lot["lot_id"] in org:
                     lot["org_photos"] = org[lot["lot_id"]]
+                vin = (lot.get("vin") or "").strip().upper()
+                if vin in report:
+                    lot["_autoteka"] = report[vin]
             catalog.load_fixes()  # ручные правки справочника (python -m app.catalog fix/rename)
             models_index = build_catalog(raw)
             prepared = [_prepare(lot, models_index) for lot in raw]
@@ -678,6 +702,7 @@ def load():
                 if lot["car"]:
                     cars.setdefault(lot["car"], []).append(lot)
             _borrow_car_photos(prepared, cars)
+            _report_photos(prepared)
             _cache["cars"] = cars
             _cache["by_id"] = {lot["lot_id"]: lot for lot in prepared}
             _cache["lots"] = prepared
@@ -699,6 +724,12 @@ def _org_answer_photos():
     """Фото из опубликованных ответов организаторов (org_requests.py): лоту без своих фото - в галерею."""
     from . import org_requests  # там импортируется этот модуль
     return org_requests.answer_photos_by_lot() if org_requests.enabled() else {}
+
+
+def _autoteka_by_vin():
+    """Характеристики и фото по VIN из отчёта (autoteka.py) - найденные машины."""
+    from . import autoteka  # там импортируется этот модуль
+    return autoteka.by_vin()
 
 
 def current_state(lot, now):
@@ -788,6 +819,8 @@ def summary(lot, state, now, favorites):
         "photo": _first_photo(lot),
         # запасные превью: не открылось первое - app.js берёт следующее (lots._photo_sets)
         "photo_alts": [s[0].get("thumb") or s[0].get("full") for s in (lot.get("photo_sets") or [])[1:] if s],
+        # «Фото из отчёта» - снимок из прошлого объявления (lots._report_photos): подпись на превью
+        "photo_note": lot["photos"][0].get("note") if lot.get("_photos_report") and lot.get("photos") else None,
         "damaged": bool(lot["damage"]) or lot["total_damage"],
         "total_damage": lot["total_damage"],
         "kind": lot["kind"],
@@ -883,6 +916,9 @@ def detail(lot, now, favorites):
         "photo_damage": lot["photo_damage"],
         # подпись кузова из оценки («Внедорожник 5 дв.») - строка «Кузов» на экране лота
         "body_name": lot.get("body") if lot["kind"] == lot_metrics.LOT_CAR else None,
+        # цвет и поколение - из отчёта по VIN (autoteka.py), у мультилота - одной из машин
+        "color": lot.get("color") if lot["kind"] == lot_metrics.LOT_CAR else None,
+        "generation": lot.get("generation") if lot["kind"] == lot_metrics.LOT_CAR else None,
         "dtp": dtp_detail(lot),
     })
     out["listings_list"], out["history"] = car_context(lot, now)
