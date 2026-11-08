@@ -215,11 +215,66 @@ def greeting(name):
     return f"Добрый день, {words[1]} {words[2]}!"
 
 
-def _short_debtor(name):
-    words = re.findall(r"[А-ЯЁ][а-яё-]+", str(name or ""))
-    if _LEGAL.search(str(name or "")) or len(words) != 3:
-        return str(name or "").strip()[:80]
-    return f"{words[0]} {words[1][0]}. {words[2][0]}."
+# Полные формы - в краткие (ООО "БНАЛ"), регистр любой: в лотах бывает и «ОБЩЕСТВО С ОГРАНИЧЕННОЙ ОТВЕТСТВЕННОСТЬЮ»
+_LEGAL_FORMS = [
+    (r"общество\s+с\s+ограниченной\s+ответственностью", "ООО"),
+    (r"публичное\s+акционерное\s+общество", "ПАО"),
+    (r"закрытое\s+акционерное\s+общество", "ЗАО"),
+    (r"открытое\s+акционерное\s+общество", "ОАО"),
+    (r"непубличное\s+акционерное\s+общество|акционерное\s+общество", "АО"),
+    (r"индивидуальный\s+предприниматель", "ИП"),
+    (r"муниципальное\s+унитарное\s+предприятие", "МУП"),
+    (r"государственное\s+унитарное\s+предприятие", "ГУП"),
+]
+_PATRONYMIC_TAIL = {"оглы", "кызы", "угли", "кизи"}
+
+
+def _person_short(words):
+    """[«Иванов», «Иван», «Иванович»] -> «Иванов И. И.»; ЗАГЛАВНЫЕ - в обычный регистр; «оглы»/«кызы» - отбрасываем."""
+    words = [w for w in words if w.lower() not in _PATRONYMIC_TAIL]
+    if not words:
+        return ""
+    fam = words[0] if not words[0].isupper() else words[0].capitalize()
+    initials = [w if w.endswith(".") else f"{w[0].upper()}." for w in words[1:3]]
+    return " ".join([fam] + initials)
+
+
+def short_debtor(name):
+    """Должник для темы и текста письма (владелец 07.11.2026): физлицо - фамилия и инициалы («Иванов И. И.»),
+    юрлицо - краткое наименование (ООО "БНАЛ"), ИП - «ИП Иванов И. И.». Непонятное - как есть."""
+    s = " ".join(html_mod.unescape(str(name or "")).split())
+    if not s:
+        return ""
+    for pattern, short in _LEGAL_FORMS:
+        s = re.sub(pattern, short, s, flags=re.I)
+    s = s.replace("«", '"').replace("»", '"').replace("“", '"').replace("”", '"')
+    m = re.match(r'^(ООО|АО|ПАО|ЗАО|ОАО|МУП|ГУП|ФГУП)\s*(.*)$', s)
+    if m:
+        return f"{m.group(1)} {m.group(2).strip()}".strip()[:80]
+    m = re.match(r"^ИП\s+(.*)$", s)
+    if m:
+        return ("ИП " + _person_short(m.group(1).split())).strip()
+    words = s.split()
+    if 2 <= len(words) <= 5 and all(re.fullmatch(r"[А-ЯЁа-яё-]+\.?", w) for w in words):
+        return _person_short(words)
+    return s[:80]
+
+
+def car_model(lot, info):
+    """Марка и модель для темы письма («Lada Granta»), без года."""
+    return (lot.get("name") if lot else "") or (info.get("title") or "автомобиль")[:60]
+
+
+def letter_subject(items):
+    """Тема (владелец 07.11.2026): «Осмотр имущества <должник> (<марка модель>)». Несколько лотов одного должника -
+    модели через запятую; разных должников - через точку с запятой."""
+    groups = {}
+    for lot, info, _ in items:
+        groups.setdefault(short_debtor(info.get("debtor")), []).append(car_model(lot, info))
+    parts = [(f"{d} " if d else "") + f"({', '.join(cars)})" for d, cars in groups.items()]
+    if len(parts) == 1 and not next(iter(groups)):
+        return f"Осмотр имущества должника {parts[0]}"  # должник неизвестен
+    return "Осмотр имущества " + "; ".join(parts)
 
 
 def car_line(lot, info):
@@ -230,7 +285,7 @@ def car_line(lot, info):
 def _lot_lines(lot, info):
     out = [car_line(lot, info) + (f", VIN {info['vin']}" if info.get("vin") else "")]
     if info.get("debtor"):
-        out.append(f"Должник: {_short_debtor(info['debtor'])}")
+        out.append(f"Должник: {short_debtor(info['debtor'])}")
     link = info.get("etp_url") or info.get("efrsb_url")
     if link:
         out.append(link)
@@ -239,11 +294,7 @@ def _lot_lines(lot, info):
 
 def letter_text(name, items):
     """items: [(lot, info, question_keys)] -> (тема, текст). Один лот - вопросы списком; несколько - по лоту."""
-    first_lot, first_info, _ = items[0]
-    if len(items) == 1:
-        subject = f"{car_line(first_lot, first_info)} — где посмотреть машину?"
-    else:
-        subject = f"{car_line(first_lot, first_info)} и ещё {len(items) - 1} — где посмотреть машины?"
+    subject = letter_subject(items)
     lines = [greeting(name), "",
              "Меня зовут Алина, я из HonestLot — помогаем людям покупать машины с торгов по банкротству."]
     if len(items) == 1:
