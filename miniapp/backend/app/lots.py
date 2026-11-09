@@ -31,6 +31,12 @@ r"""
     остальные - на экране лота "эта машина на других площадках";
   - последовательно - торги не состоялись, машину выставили снова: это
     история торгов машины на экране лота.
+КОПИЯ «ВНЕ ЭТП» (с 09.11.2026). Агрегатор часто публикует те же торги дважды: на площадке (с графиком
+публичного предложения и итогом) и «вне ЭТП» - без графика, со стартовой ценой. 09.11 торги Citroen C4 на
+ТоргГрупп завершились на цене 275 000, копия осталась открытой за 370 000, и владельцу пришло «выставлена
+снова: 370 000 (было 275 000)». Теперь копия связывается со своими торгами на площадке (_link_twins: та же
+машина, тот же старт и тот же окончательный срок) и берёт у них график (текущую цену) и итог: закрыты торги
+на площадке - закрыта и копия. Смена одной на другую - не перевыставление (notify._fav_events).
 Связываем только лоты "одна машина" с VIN из 17 знаков (lot["car"]);
 мультилоты и лоты без VIN живут сами по себе.
 
@@ -701,12 +707,37 @@ def load():
             for lot in prepared:
                 if lot["car"]:
                     cars.setdefault(lot["car"], []).append(lot)
+            _link_twins(cars)
             _borrow_car_photos(prepared, cars)
             _report_photos(prepared)
             _cache["cars"] = cars
             _cache["by_id"] = {lot["lot_id"]: lot for lot in prepared}
             _cache["lots"] = prepared
         return _cache["lots"]
+
+
+def _link_twins(cars):
+    """Копия торгов «вне ЭТП» -> её торги на площадке (см. «КОПИЯ «ВНЕ ЭТП»» в начале модуля): тот же старт и тот
+    же окончательный срок (±1 день). Копия берёт график (если своего нет) и итог; обе знают друг друга (_twin)."""
+    for group in cars.values():
+        if len(group) < 2:
+            continue
+        on_etp = [x for x in group if not x["_off_etp"]]
+        for lot in group:
+            if not lot["_off_etp"] or not lot.get("price_start"):
+                continue
+            twin = next((x for x in on_etp if x.get("price_start") == lot.get("price_start")
+                         and x["_final_deadline"] and lot["_final_deadline"]
+                         and abs(x["_final_deadline"] - lot["_final_deadline"]) <= datetime.timedelta(days=1)), None)
+            if twin is None:
+                continue
+            lot["_twin"], twin["_twin"] = twin["lot_id"], lot["lot_id"]
+            if not lot["_periods"] and twin["_periods"]:
+                lot["_periods"], lot["_periods_text"], lot["trade"] = twin["_periods"], twin["_periods_text"], twin["trade"]
+            if twin["_closed_status"] or twin["_pending_status"] or twin.get("_etp_pending"):
+                lot["status"] = twin["status"]
+                lot["_closed_status"], lot["_pending_status"] = twin["_closed_status"], twin["_pending_status"]
+                lot["_etp_pending"] = twin.get("_etp_pending")
 
 
 def car_lots(lot):

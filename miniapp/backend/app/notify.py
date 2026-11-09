@@ -501,7 +501,13 @@ def _fav_events(telegram_id, now, now_iso, channels):
             elif row["is_open"] and row["lot_id"] != it["id"]:
                 old = lots.get(row["lot_id"])
                 old_open = old is not None and lots.is_open(old, lots.current_state(old, now), now)
-                if not old_open:
+                # копия тех же торгов «вне ЭТП» (lots._link_twins) - не перевыставление (09.11.2026: «выставлена
+                # снова: 370 000 (было 275 000)» при завершённых торгах на площадке)
+                twins = old is not None and (old.get("_twin") == it["id"] or lot.get("_twin") == row["lot_id"])
+                if twins:
+                    if price is not None and row["price"] is not None and price < row["price"]:
+                        events.append(("price_down", it, key, row["price"]))
+                elif not old_open:
                     events.append(("relisted", it, key, row["price"]))
                 elif price is not None and row["price"] is not None and price < row["price"]:
                     events.append(("price_down", it, key, row["price"]))
