@@ -2146,6 +2146,7 @@ _CDT_IMAGE_RE = re.compile(r"https://webapi\.torgi\.cdtrf\.ru/LotImage/public\?L
 # НИС - фото в странице торгов, но оригиналы с телефона 4000x3000 по несколько МБ (уменьшаем); Центр
 # реализации - фото PDF-документом в «Документах» лота. Обходит их etp_collect.photo_pass.
 DOC_PHOTO_HOSTS = {"nistp.ru", "bankrupt.centerr.ru", "etp-profit.ru"}
+# ТоргГрупп и АукционПРО фото страницы дают сами (REPLACE_PHOTO_HOSTS), а у лота без них - документы (с 09.11.2026)
 _NIS_IMAGE_RE = re.compile(r"<a[^>]*href='(https://nistp\.ru/files/images/[^']+)'[^>]*data-lightbox='images_(\d+)'")
 _NIS_LOT_RE = re.compile(r"trade_nid=(\d+)(?:#lot(\d+))?")
 
@@ -2186,6 +2187,33 @@ def centerr_attachments(html):
 
 
 _PROFIT_FILE_RE = re.compile(r'<a class="[^"]*file-link[^"]*" href="([^"]+)"[^>]*>(.*?)</a>', re.S)
+
+
+# ТоргГрупп и АукционПРО (один движок, с 09.11.2026): у лота без фото на странице фото часто лежат PDF в документах
+# лота («Фотографии автомобиля.pdf», «Фото ТС 23.04.2026.pdf» - у 4 из 12 проверенных лотов без фото). Таблица
+# документов приходит отдельным запросом (DocumentsTable, его делает скрипт страницы), файл - /Document/Details/<guid>.
+TORGGROUP_HOSTS = ("bankrot.torggroup.org", "au-pro.ru")
+_TG_LOT_RE = re.compile(r"/TradeLot/View/(\d+)")
+_TG_DOC_RE = re.compile(r"<a href='(/Document/Details/[0-9a-f-]{36})'[^>]*>([^<]+)</a>")
+
+
+def torggroup_docs_url(url):
+    """Адрес таблицы документов лота ТоргГрупп / АукционПРО или None."""
+    m = _TG_LOT_RE.search(url or "")
+    host = etp_status.host(url)
+    if not m or host not in TORGGROUP_HOSTS:
+        return None
+    n = m.group(1)
+    return (f"https://{host}/TradeLot/DocumentsTable/{n}?pageSize=50&currentPage=1&sortBy=Id&asc=True"
+            f"&tradeLotId={n}&signAction=True&showAction=False")
+
+
+def torggroup_attachments(url, table_html):
+    """Документы лота [(адрес, название, подпись)] для docphotos.attachment_photos (сканы ПТС/СТС и договоры он
+    отсеет сам)."""
+    host = etp_status.host(url)
+    return [(f"https://{host}{path}", html_lib.unescape(name).strip(), "")
+            for path, name in _TG_DOC_RE.findall(table_html or "")]
 
 
 def profit_attachments(url, html):

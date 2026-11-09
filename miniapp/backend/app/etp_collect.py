@@ -228,7 +228,7 @@ def photo_candidates(now):
         if host not in etp_lots.REPLACE_PHOTO_HOSTS and host not in etp_lots.DOC_PHOTO_HOSTS:
             continue
         # лоты, собранные с площадок, - свои фото у них уже есть; кроме ЦДТ без фото и Профита (документы, docphotos)
-        if etp_lots.is_etp_lot_id(r["lot_id"]) and not (host in (CDT_HOST, "etp-profit.ru")
+        if etp_lots.is_etp_lot_id(r["lot_id"]) and not (host in (CDT_HOST, "etp-profit.ru") + etp_lots.TORGGROUP_HOSTS
                                                          and (r["photos"] or "[]") == "[]"):
             continue
         if r["etp_photos_at"] and not _stale(r["etp_photos_at"], now, PHOTO_RECHECK_DAYS):
@@ -256,7 +256,7 @@ def _cdt_doc_photos(url):
         return None
 
 
-def _doc_photos(url, html):
+def _doc_photos(url, html, get=None):
     """Фото, которые сервер сохраняет у себя (docphotos): ЦДТ - документы торгов, НИС - уменьшенные оригиналы со
     страницы, Центр реализации - PDF «ФОТО» в документах лота, Профит - jpg и PDF в документах лота. None - не
     вышло или не наша площадка."""
@@ -271,6 +271,12 @@ def _doc_photos(url, html):
             return docphotos.attachment_photos(etp_lots.centerr_attachments(html)) or None
         if host == "etp-profit.ru":  # Профит: jpg с телефона по 4-7 МБ и PDF «Фото» в документах лота
             return docphotos.attachment_photos(etp_lots.profit_attachments(url, html)) or None
+        if host in etp_lots.TORGGROUP_HOSTS:  # ТоргГрупп, АукционПРО: PDF «Фото…» в документах лота (09.11.2026)
+            docs = etp_lots.torggroup_docs_url(url)
+            if not docs:
+                return None
+            files = etp_lots.torggroup_attachments(url, (get or status_refresh.fetch)(docs))
+            return docphotos.attachment_photos(files)  # [] - фото в документах нет: лот проверен
     except status_refresh.HostPaused:
         raise
     except Exception as e:
@@ -288,7 +294,7 @@ def photo_pass(now=None, get=status_refresh.fetch, sleep=time.sleep, limit=PHOTO
             html = get(url)
             photos = etp_lots.page_photos(url, html)
             if not photos:
-                photos = _doc_photos(url, html)
+                photos = _doc_photos(url, html, get)
         except status_refresh.HostPaused:  # площадка закрыла доступ - её лоты в следующий раз
             st["fail"] += 1
             continue
