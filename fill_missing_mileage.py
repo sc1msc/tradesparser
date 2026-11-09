@@ -64,6 +64,11 @@ evaluate_tronk.py (полная оценка цены - там своя, бол�
     запись в лист оборвётся, следующий прогон скопирует пробег из
     справочника, а не оплатит VIN ещё раз.
 
+С 09.11.2026 платит сервер, если config.TRONK_ON_SERVER (шаг 3 переезда сбора в базу сервера, TODO.md):
+отбор кандидатов и бесплатное копирование - здесь, как раньше; VIN, которых нет в справочнике, уходят на
+сервер (tronk_remote.buy), он сам проверяет лимит за день и месячный бюджет и платит. Откат -
+TRONK_ON_SERVER = False.
+
 Неправдоподобный пробег (больше lot_metrics.MAX_PLAUSIBLE_MILEAGE_KM -
 лот 7147717, Renault Logan 2007: 2 224 050 км) в mileage_km не пишется:
 статус "suspicious", сырое показание - в mileage_probeg_km для проверки
@@ -80,6 +85,7 @@ import expenses
 import lot_metrics
 import sheets_writer
 import tronk_mileage
+import tronk_remote
 import vin_cache
 
 
@@ -139,24 +145,15 @@ def checked_by_vin(rows):
 def updates_from_tronk(fields, checked_at):
     """Ответ TRONK (tronk_mileage.extract_latest_mileage) -> поля строки.
     Неправдоподобный пробег - статус "suspicious", mileage_km не пишется."""
-    updates = {
-        "mileage_probeg_status": fields["status"],
-        "mileage_probeg_date": fields["mileage_date"],
-        "mileage_probeg_source": fields["mileage_source"],
-        "mileage_probeg_checked_at": checked_at,
-    }
-    if fields["mileage_km"]:
-        # Сырое показание - всегда в mileage_probeg_km, чтобы было видно, из
-        # чего посчитано (или почему отброшено).
-        updates["mileage_probeg_km"] = fields["mileage_km"]
-        if lot_metrics.plausible_mileage(fields["mileage_km"]) is None:
-            updates["mileage_probeg_status"] = "suspicious"
-        else:
-            # В mileage_km - не сырое показание, а пересчитанное на сегодня
-            # (+ANNUAL_MILEAGE_KM за каждый год с даты замера).
-            updates["mileage_km"] = tronk_mileage.extrapolate_mileage(
-                fields["mileage_km"], fields["mileage_date_obj"], config.ANNUAL_MILEAGE_KM
-            )
+    # Сырое показание - всегда в mileage_probeg_km, чтобы было видно, из чего посчитано (или почему
+    # отброшено); те же поля - в справочнике по VIN (tronk_mileage.cache_record, общая с сервером).
+    updates = tronk_mileage.cache_record(fields, checked_at)
+    if fields["mileage_km"] and updates["mileage_probeg_status"] != "suspicious":
+        # В mileage_km - не сырое показание, а пересчитанное на сегодня
+        # (+ANNUAL_MILEAGE_KM за каждый год с даты замера).
+        updates["mileage_km"] = tronk_mileage.extrapolate_mileage(
+            fields["mileage_km"], fields["mileage_date_obj"], config.ANNUAL_MILEAGE_KM
+        )
     return updates
 
 
@@ -194,8 +191,40 @@ def _flush_cache(cache):
                          f"в этом прогоне и не попавшие в лист lots, в следующий раз оплатятся снова.")
 
 
+def _buy_on_server(rows_by_vin, worksheet, header, cache):
+    """Платные запросы делает сервер (config.TRONK_ON_SERVER, с 09.11.2026, шаг 3 переезда сбора в базу
+    сервера): ПК отдаёт ему VIN, сервер проверяет справочник, лимит за день и месячный бюджет, платит
+    TRONK, пишет справочник (cars) и учёт расходов у себя и возвращает строки справочника. Дальше - как
+    с донором: пробег пересчитывается на сегодня и пишется во все строки VIN."""
+    vins = list(rows_by_vin)[: config.MILEAGE_MAX_PER_RUN]
+    print(f"Платные запросы пробега - на сервере (config.TRONK_ON_SERVER). VIN к запросу: {len(vins)} "
+          f"(~{len(vins) * tronk_mileage.PRICE_PER_REQUEST_RUB[config.MILEAGE_METHOD]:.2f} руб.)")
+    if not automation.confirm(f"\nПодтвердите {len(vins)} ПЛАТНЫХ запросов пробега к TRONK через сервер (yes / нет): "):
+        print("Отменено, ни одного запроса не отправлено.")
+        return
+    now = datetime.datetime.now().isoformat(timespec="seconds")
+    res = tronk_remote.buy("mileage", vins)
+    updates = {}
+    for vin, rec in res["cars"].items():
+        if (rec.get("mileage_probeg_status") or "").strip() not in vin_cache.MILEAGE_FINAL:
+            continue
+        cache.update(vin, {f: rec.get(f) for f in vin_cache.MILEAGE_FIELDS}, autoflush=False)  # копия листа
+        for r in rows_by_vin.get(vin, []):
+            updates[r["_row_num"]] = updates_from_donor(rec)
+    for vin, status in res["errors"].items():  # ошибка TRONK - статус в строки, следующий прогон повторит
+        for r in rows_by_vin.get(vin, []):
+            updates[r["_row_num"]] = {"mileage_probeg_status": status, "mileage_probeg_checked_at": now}
+    sheets_writer.batch_set_rows(worksheet, updates, header=header)
+    _flush_cache(cache)
+    filled = sum(1 for u in updates.values() if u.get("mileage_km") is not None)
+    print(f"\nГотово. Сервер оплатил запросов: {res['paid']} (~{res['spent']:.2f} руб.), строк с пробегом: {filled}, "
+          f"ошибок: {len(res['errors'])}, отложено (лимит/бюджет): {len(res['deferred'])}.")
+
+
 def run():
-    if config.TRONK_API_KEY.startswith("ВСТАВЬТЕ"):
+    if config.TRONK_ON_SERVER:
+        pass  # ключ TRONK - на сервере (HONESTLOT_TRONK_KEY), локальный не нужен
+    elif config.TRONK_API_KEY.startswith("ВСТАВЬТЕ"):
         print("Сначала впишите настоящий TRONK_API_KEY в config.py")
         return
 
@@ -249,6 +278,10 @@ def run():
             rows_by_vin.setdefault(_vin(r), []).append(r)
     if not rows_by_vin:
         print("Платных запросов не нужно, выхожу.")
+        return
+
+    if config.TRONK_ON_SERVER:
+        _buy_on_server(rows_by_vin, worksheet, header, cache)
         return
 
     vins = list(rows_by_vin)

@@ -104,6 +104,13 @@ def _expenses_start():
 
 def _expenses_end():
     try:
+        if config.TRONK_ON_SERVER:  # траты TRONK сервера - в журнал ПК (сводка и бюджет ниже их учитывают)
+            try:
+                added = expenses.pull_server_tronk()
+                if added:
+                    print(f"Учёт расходов: с сервера дописано трат TRONK: {added}")
+            except Exception as e:  # noqa: BLE001
+                print(f"Учёт расходов: траты TRONK с сервера не получены ({str(e)[:120]})")
         expenses.build_report()
         print(expenses.summary_text())
         low = expenses.low_balance_text()

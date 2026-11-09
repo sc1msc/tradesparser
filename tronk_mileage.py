@@ -13,13 +13,16 @@
 только ради пробега (там пробег - лишь побочный показатель).
 
 ВАЖНО: каждый вызов get_mileage_history() - платный запрос, деньги
-списываются с аккаунта TRONK. Этот модуль не вызывается автоматически -
-только явным запуском fill_missing_mileage.py (с подтверждением стоимости).
+списываются с аккаунта TRONK. Его делают только fill_missing_mileage.py (шаг 2, с подтверждением
+стоимости) и, с 09.11.2026, сервер мини-аппа (miniapp/backend/app/tronk.py, config.TRONK_ON_SERVER).
+Модуль без config и gspread: его копирует образ сервера (deploy.sh SHARED).
 """
 import datetime
 import re
 
 import requests
+
+import lot_metrics
 
 ENDPOINTS = {
     "probeg": "https://data.tronk.info/probeg.ashx",
@@ -131,6 +134,24 @@ def _unwrap_entry(entry):
     if isinstance(entry, dict) and "Probeg" not in entry and "m_probeg" in entry:
         return entry["m_probeg"]
     return entry
+
+
+def cache_record(fields, checked_at):
+    """Ответ TRONK (extract_latest_mileage) -> поля справочника по VIN (vin_cache.MILEAGE_FIELDS): сырое
+    показание, дата и источник замера. Неправдоподобный пробег (lot_metrics.MAX_PLAUSIBLE_MILEAGE_KM) -
+    статус "suspicious". Пересчёт на сегодня - у того, кто пишет mileage_km (fill_missing_mileage).
+    Одна функция для ПК и сервера (tronk.py), чтобы справочник заполнялся одинаково."""
+    rec = {
+        "mileage_probeg_status": fields["status"],
+        "mileage_probeg_date": fields["mileage_date"],
+        "mileage_probeg_source": fields["mileage_source"],
+        "mileage_probeg_checked_at": checked_at,
+    }
+    if fields["mileage_km"]:
+        rec["mileage_probeg_km"] = fields["mileage_km"]
+        if lot_metrics.plausible_mileage(fields["mileage_km"]) is None:
+            rec["mileage_probeg_status"] = "suspicious"
+    return rec
 
 
 def extrapolate_mileage(mileage_km, measured_on, annual_km, today=None):

@@ -22,6 +22,12 @@ r"""
     Cloud по тарифу) - одна строка в месяц, при первом прогоне месяца.
     Настоящий счёт может отличаться - поправьте сумму в ledger.csv.
 
+С 09.11.2026 TRONK может оплачивать сервер (config.TRONK_ON_SERVER, шаг 3 переезда сбора в базу сервера):
+его траты - в таблице tronk_spend на сервере, в журнал ПК они дописываются в конце прогона
+(pull_server_tronk, примечание «сервер #<номер>» - по нему повтор не дописывается). Месячный бюджет
+тогда считает сервер; чтобы он видел и траты ПК, журнал ПК один раз отправляется туда:
+python expenses.py --to-server (повтор безопасен).
+
 Ошибки учёта никогда не роняют пайплайн: учёт - вспомогательный.
 """
 import csv
@@ -119,6 +125,55 @@ def record_tronk(method, requests_count, balance_before, balance_after, price, s
         record("TRONK", method, amount, qty=requests_count, price=price, balance=balance_after, note=note)
     except OSError as e:
         print(f"  Учёт расходов: не удалось записать ({e})")
+
+
+# ---------- траты TRONK на сервере (config.TRONK_ON_SERVER) ----------
+
+SERVER_NOTE = "сервер #"
+
+
+def _server():
+    url = (getattr(config, "MINIAPP_API_URL", "") or "").rstrip("/")
+    token = getattr(config, "MINIAPP_IMPORT_TOKEN", "")
+    if not url or not token:
+        raise RuntimeError("нет MINIAPP_API_URL / MINIAPP_IMPORT_TOKEN в local_secrets.py")
+    return url, {"X-Import-Token": token}
+
+
+def pull_server_tronk():
+    """Траты TRONK сервера (GET /api/tronk/spend) - в журнал, кроме уже дописанных. -> сколько дописано."""
+    url, headers = _server()
+    r = requests.get(f"{url}/api/tronk/spend", headers=headers, timeout=60)
+    r.raise_for_status()
+    have = {row["примечание"] for row in load() if row.get("примечание", "").startswith(SERVER_NOTE)}
+    added = 0
+    for s in r.json().get("rows") or []:
+        note = f"{SERVER_NOTE}{s['id']}"
+        if s.get("origin") != "server" or note in have:
+            continue
+        try:
+            when = datetime.datetime.fromisoformat(str(s["at"])[:19])
+        except ValueError:
+            when = None
+        record("TRONK", s.get("method") or "", float(s.get("amount") or 0), qty=s.get("requests"),
+               price=s.get("price"), balance=s.get("balance_after"), note=note, when=when)
+        added += 1
+    return added
+
+
+def push_to_server():
+    """Траты TRONK из журнала ПК - на сервер (POST /api/tronk/spend), для его месячного бюджета."""
+    rows = []
+    for r in _rows():
+        if r["сервис"] != "TRONK" or r["вид"] != KIND_SPEND or r["примечание"].startswith(SERVER_NOTE):
+            continue
+        rows.append({"at": r["_when"].isoformat(timespec="seconds"), "method": r["что"],
+                     "requests": int(_num(r["сколько"]) or 0) or None, "price": _num(r["цена"]),
+                     "amount": r["_amount"], "balance": r["_balance"], "note": r["примечание"]})
+    url, headers = _server()
+    resp = requests.post(f"{url}/api/tronk/spend", headers=headers, json={"rows": rows}, timeout=60)
+    resp.raise_for_status()
+    return len(rows), resp.json()
 
 
 # ---------- постоянные расходы и снимок баланса ----------
@@ -292,6 +347,11 @@ thead th{{font-size:12px;color:var(--hint);font-weight:600}} tr:last-child td,tr
 
 
 if __name__ == "__main__":
+    if "--to-server" in sys.argv:
+        n, res = push_to_server()
+        print(f"Траты TRONK с ПК: {n} строк, сервер добавил {res.get('added')}, уже были {res.get('skipped')}; "
+              f"траты месяца на сервере: {res.get('month_spent')} руб.")
+        raise SystemExit(0)
     if "--balance" in sys.argv:
         print(f"Баланс TRONK: {snapshot_tronk_balance()}")
     print(f"Сводка: {os.path.abspath(build_report())}")

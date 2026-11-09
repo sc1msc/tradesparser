@@ -38,6 +38,10 @@ API мини-аппа honestlot (FastAPI) + раздача статики фро
                                    (etp_collect.py) - ПК дописывает новые в лист lots
   GET    /api/cars, POST /api/cars - (ключ импорта) справочник по VIN (cars.py) - ПК читает и пишет его
                                    вместо листа vin_cache
+  POST   /api/tronk/{mileage|dtp} - (ключ импорта) платные запросы TRONK сервером по VIN с ПК (tronk.py,
+                                   config.TRONK_ON_SERVER; выключено без HONESTLOT_TRONK=1)
+  GET    /api/tronk/spend, POST /api/tronk/spend - (ключ импорта) траты TRONK: серверные строки - в журнал
+                                   ПК, журнал ПК - сюда (для месячного бюджета)
   GET    /api/source-lots        - (ключ импорта) сводка всех листингов (source_lots.py, сбор агрегатора
                                    сервером в тени - agg_collect.py) для сверки с листом lots на ПК
   POST   /api/source-lots        - (ключ импорта) перенос листа lots с ПК (source_sync.py --to-server)
@@ -81,7 +85,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import (agg_collect, auth, autoteka, backup, billing, cars, db, docphotos, etp_collect, imgproxy, lots,
-               notify, org_requests, sales, searches, site, source_lots, stats, status_refresh, watchdog)
+               notify, org_requests, sales, searches, site, source_lots, stats, status_refresh, tronk, watchdog)
 
 FRONTEND_DIR = os.environ.get("HONESTLOT_FRONTEND_DIR") or os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "frontend"
@@ -361,6 +365,50 @@ def api_cars_upsert(payload: CarsPayload, x_import_token: str = Header(default="
         raise HTTPException(status_code=413, detail=f"не больше {cars.MAX_BATCH} VIN за запрос")
     added, changed, skipped = cars.upsert(payload.cars, _now_iso())
     return {"added": added, "changed": changed, "skipped": skipped}
+
+
+class TronkPayload(BaseModel):
+    vins: list[str]
+
+
+def _tronk_on():
+    if not tronk.enabled():
+        raise HTTPException(status_code=404, detail="TRONK на сервере выключен (HONESTLOT_TRONK)")
+
+
+@app.post("/api/tronk/{kind}")
+def api_tronk_buy(kind: str, payload: TronkPayload, x_import_token: str = Header(default="")):
+    """Пробег (mileage) или ДТП (dtp) по VIN: из справочника бесплатно, остальное - платный запрос TRONK в
+    пределах лимита дня и месячного бюджета (tronk.buy). Пачки идут по одной."""
+    _check_import_token(x_import_token)
+    _tronk_on()
+    if kind not in tronk.KINDS:
+        raise HTTPException(status_code=404, detail="нет такого запроса")
+    if len(payload.vins) > tronk.MAX_VINS_PER_CALL:
+        raise HTTPException(status_code=413, detail=f"не больше {tronk.MAX_VINS_PER_CALL} VIN за запрос")
+    return tronk.buy(kind, payload.vins)
+
+
+@app.get("/api/tronk/spend")
+def api_tronk_spend(since: str = "", x_import_token: str = Header(default="")):
+    """Траты TRONK (tronk_spend) с даты since: ПК дописывает серверные строки в свой журнал."""
+    _check_import_token(x_import_token)
+    _tronk_on()
+    return {"rows": tronk.spend_rows(since or None), "month_spent": round(tronk.month_spent(), 2),
+            "budget": tronk.budget()}
+
+
+class SpendPayload(BaseModel):
+    rows: list[dict]
+
+
+@app.post("/api/tronk/spend")
+def api_tronk_spend_import(payload: SpendPayload, x_import_token: str = Header(default="")):
+    """Журнал трат TRONK с ПК (expenses.py --to-server) - чтобы месячный бюджет сервера считал и их."""
+    _check_import_token(x_import_token)
+    _tronk_on()
+    added, skipped = tronk.import_pc_rows(payload.rows)
+    return {"added": added, "skipped": skipped, "month_spent": round(tronk.month_spent(), 2)}
 
 
 @app.get("/api/source-lots")

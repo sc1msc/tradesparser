@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-ДТП по VIN для машин ленты - ПЛАТНЫЙ шаг конвейера (TRONK, метод dtp, ~0.4 руб/запрос).
+ДТП по VIN для машин ленты - ПЛАТНЫЙ шаг конвейера (TRONK, метод dtp, ~0.6 руб/запрос с 09.11.2026).
 
 Зачем. На экране лота мини-аппа блок «ДТП: 2» (раскрывается: даты, места и схемы повреждений;
 подробности - в Pro) или «ДТП не найдены» (решения владельца 19.10.2026). Скидка к рынку часто
@@ -20,10 +20,13 @@ TRONK (config.TRONK_MONTHLY_BUDGET_RUB, общий с пробегом; трат
 Лист lots_current_month шаг не меняет: пишет только справочник vin_cache. В мини-апп ДТП уходят
 выгрузкой (export_to_miniapp.py читает справочник по VIN).
 
+С 09.11.2026 платит сервер, если config.TRONK_ON_SERVER (шаг 3 переезда сбора в базу сервера, TODO.md):
+список VIN - здесь, запросы, лимит за день, бюджет и учёт - на сервере (tronk_remote.buy). Откат -
+TRONK_ON_SERVER = False.
+
 Запуск: python fill_dtp.py (шаг 7 run_pipeline.py: после пересборки lots_current_month, перед выгрузкой).
 """
 import datetime
-import json
 import time
 
 import gspread
@@ -34,6 +37,7 @@ import config
 import expenses
 import lot_metrics
 import tronk_dtp
+import tronk_remote
 import vin_cache
 
 SOURCE_SHEET = "lots_current_month"
@@ -55,17 +59,7 @@ def feed_vins(rows):
     return out
 
 
-def cache_fields(result, checked_at):
-    """Результат tronk_dtp.parse -> поля справочника (vin_cache.DTP_FIELDS)."""
-    return {
-        "dtp_status": result["status"],
-        "dtp_count": len(result["accidents"]) if result["status"] == "ok" else None,
-        # компактный JSON: список ДТП (tronk_dtp.parse), пустой список - «ДТП не найдены»
-        "dtp_accidents": json.dumps(result["accidents"], ensure_ascii=False, separators=(",", ":"))
-        if result["status"] == "ok" else None,
-        "dtp_as_of": result["as_of"],
-        "dtp_checked_at": checked_at,
-    }
+cache_fields = tronk_dtp.cache_fields  # общая с сервером (tronk.py)
 
 
 def _flush_cache(cache, final=True):
@@ -81,8 +75,39 @@ def _flush_cache(cache, final=True):
                              f"прогоне в следующий раз оплатится снова.")
 
 
+def _buy_on_server(todo, cache):
+    """Платные запросы делает сервер (config.TRONK_ON_SERVER, с 09.11.2026): он сам проверяет справочник, лимит
+    за день и месячный бюджет, платит TRONK и пишет справочник (cars) и учёт расходов у себя. Здесь - только
+    копия в лист vin_cache, пока он зеркало (config.VIN_STORE_MIRROR_SHEET)."""
+    to_process = todo[: config.DTP_MAX_PER_RUN]
+    print(f"Платные запросы ДТП - на сервере (config.TRONK_ON_SERVER). VIN к запросу: {len(to_process)} "
+          f"(~{len(to_process) * tronk_dtp.PRICE_PER_REQUEST_RUB:.2f} руб. и дороже, если TRONK поднял цену)")
+    if not automation.confirm(f"\nПодтвердите {len(to_process)} ПЛАТНЫХ запросов ДТП к TRONK через сервер (yes / нет): "):
+        print("Отменено, ни одного запроса не отправлено.")
+        return
+    res = tronk_remote.buy("dtp", to_process)
+    found = clean = no_data = 0
+    for vin, rec in res["cars"].items():
+        status = (rec.get("dtp_status") or "").strip()
+        if status not in vin_cache.DTP_FINAL:
+            continue
+        cache.update(vin, {f: rec.get(f) for f in vin_cache.DTP_FIELDS}, autoflush=False)
+        if status == "no_data":
+            no_data += 1
+        elif str(rec.get("dtp_count") or "0") not in ("0", "0.0"):
+            found += 1
+        else:
+            clean += 1
+    _flush_cache(cache)
+    print(f"\nГотово. Сервер оплатил запросов: {res['paid']} (~{res['spent']:.2f} руб.); с ДТП: {found}, ДТП не "
+          f"найдены: {clean}, нет данных: {no_data}, ошибок: {len(res['errors'])}, отложено (лимит/бюджет): "
+          f"{len(res['deferred'])}.")
+
+
 def run():
-    if config.TRONK_API_KEY.startswith("ВСТАВЬТЕ"):
+    if config.TRONK_ON_SERVER:
+        pass  # ключ TRONK - на сервере (HONESTLOT_TRONK_KEY), локальный не нужен
+    elif config.TRONK_API_KEY.startswith("ВСТАВЬТЕ"):
         print("Сначала впишите настоящий TRONK_API_KEY в local_secrets.py")
         return
     print("Подключаюсь к Google Таблице...")
@@ -97,6 +122,10 @@ def run():
     todo = [v for v in vins if not cache.dtp(v, config.DTP_TTL_DAYS)]
     print(f"Машин в срезе с VIN: {len(vins)}, ДТП уже известны: {len(vins) - len(todo)}, к запросу: {len(todo)}")
     if not todo:
+        return
+
+    if config.TRONK_ON_SERVER:
+        _buy_on_server(todo, cache)
         return
 
     to_process = todo[: config.DTP_MAX_PER_RUN]

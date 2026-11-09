@@ -115,6 +115,7 @@ HonestLot Pro; до 30.11.2026 Pro бесплатно для всех, новы�
 | `collect_rules.py`, `miniapp/backend/app/agg_collect.py`, `source_lots.py`, `source_sync.py` (сбор агрегатора на сервере, переезд в базу) | miniapp-internals, architecture, config, pipeline, runbook |
 | шаги `run_pipeline.py`, `config.py` | pipeline, config, runbook |
 | `fill_dtp.py`, `tronk_dtp.py` (ДТП по VIN) | pipeline, data-sources, miniapp-guide, faq, costs |
+| `tronk_remote.py`, `miniapp/backend/app/tronk.py` (TRONK на сервере) | pipeline, miniapp-internals, config, runbook, costs |
 | `miniapp/backend/app/autoteka.py` (характеристики и фото по VIN с открытой страницы Автотеки) | data-sources, miniapp-internals, miniapp-guide, faq, runbook, config, architecture |
 | новые `automation.alert(...)` | runbook |
 | `.claude/skills/weekly-review/` (еженедельное ревью кода) | runbook |

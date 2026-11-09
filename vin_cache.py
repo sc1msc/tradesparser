@@ -161,12 +161,12 @@ def server_load():
     return out
 
 
-def _post_retry(url, headers, payload, sleep=time.sleep):
+def _post_retry(url, headers, payload, sleep=time.sleep, timeout=120):
     """POST с повторами: обрыв, таймаут и 5xx (сервер перезапускается при выкладке ~15 с) - ещё раз через 5, 30,
     60 с; 4xx (неверный ключ, слишком большая пачка) - сразу ошибка, повтор не поможет."""
     for attempt in range(len(SERVER_RETRY_PAUSES) + 1):
         try:
-            resp = requests.post(url, headers=headers, json=payload, timeout=120)
+            resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
             if resp.status_code < 500:
                 resp.raise_for_status()
                 return resp

@@ -75,6 +75,11 @@ python run_pipeline.py --test-notify  # проверить, что уведом�
 
 ### 2. Пробег через TRONK — `fill_missing_mileage.py` (платно)
 
+С 09.11.2026 TRONK может оплачивать сервер мини-аппа (`config.TRONK_ON_SERVER = True`, шаг 3 переезда сбора в
+базу сервера): кандидаты и бесплатное копирование — как раньше, а VIN, которых нет в справочнике, уходят на
+сервер (`tronk_remote.py`, пачками по 20, `POST /api/tronk/…`). Сервер сам смотрит справочник, лимит за
+день, месячный бюджет и платит (`miniapp/backend/app/tronk.py`). Откат — `TRONK_ON_SERVER = False`.
+
 - Кандидаты: лоты в `lots` с VIN, без `mileage_km`, актуальные (срок, у ПП — текущего этапа, в
   ближайшие 60 дней), не закрытые, ещё не проверенные (`mileage_probeg_status` не `ok`,
   `no_data`, `suspicious`).
@@ -166,6 +171,11 @@ python run_pipeline.py --test-notify  # проверить, что уведом�
 `build_lot_selections.py`, запись с тем же `key` в `selections.py`.
 
 ### 7. ДТП по VIN через TRONK — `fill_dtp.py` (платно, с 19.10.2026)
+
+С 09.11.2026 TRONK может оплачивать сервер мини-аппа (`config.TRONK_ON_SERVER = True`, шаг 3 переезда сбора в
+базу сервера): кандидаты и бесплатное копирование — как раньше, а VIN, которых нет в справочнике, уходят на
+сервер (`tronk_remote.py`, пачками по 20, `POST /api/tronk/…`). Сервер сам смотрит справочник, лимит за
+день, месячный бюджет и платит (`miniapp/backend/app/tronk.py`). Откат — `TRONK_ON_SERVER = False`.
 
 1. Берёт VIN машин из `lots_current_month` (лоты «одна машина», VIN из 17 знаков).
 2. Пропускает VIN, по которым в справочнике `vin_cache` уже есть ответ моложе 180 дней

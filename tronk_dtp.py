@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-ДТП по VIN через ПЛАТНЫЙ метод TRONK dtp («ДТП по VIN (кэш)», ~0.4 руб/запрос на 19.10.2026).
+ДТП по VIN через ПЛАТНЫЙ метод TRONK dtp («ДТП по VIN (кэш)», ~0.4 руб/запрос на 19.10.2026, 0.6 - с 09.11.2026).
 Документация: https://data.tronk.info/docs/dtp
 
 Метод отдаёт то, что уже есть в базе TRONK (данные Госавтоинспекции, собранные раньше), а не
@@ -18,18 +18,20 @@ https://data.tronk.info/img.ashx?mode=sr&id=<номер>; открывается
 это общие шаблоны, поэтому храним только номер, а картинку отдаёт наш сервер через /img (кэш).
 Модель в ответе бывает обобщённой («Прочие модели Mazda») - сверять с лотом можно только марку.
 
-ВАЖНО: каждый вызов get_dtp() - платный запрос. Модуль вызывает только fill_dtp.py (шаг конвейера
-с лимитом и месячным бюджетом).
+ВАЖНО: каждый вызов get_dtp() - платный запрос. Его делают только fill_dtp.py (шаг конвейера с лимитом
+и месячным бюджетом) и, с 09.11.2026, сервер мини-аппа (miniapp/backend/app/tronk.py,
+config.TRONK_ON_SERVER). Модуль без config и gspread: его копирует образ сервера (deploy.sh SHARED).
 """
 import datetime
+import json
 import re
 
 import requests
 
 ENDPOINT = "https://data.tronk.info/dtp.ashx"
 METHOD = "dtp"
-# Цена, если прайс TRONK (метод profile) не ответил; проверено списанием 19.10.2026.
-PRICE_PER_REQUEST_RUB = 0.4
+# Цена, если прайс TRONK (метод profile) не ответил: 0.4 по списанию 19.10.2026, 0.6 по прайсу 09.11.2026.
+PRICE_PER_REQUEST_RUB = 0.6
 SCHEME_ID_RE = re.compile(r"[?&]id=(\d+)")
 NO_DATA_RE = re.compile(r"не удалось получить данные", re.I)
 
@@ -55,6 +57,20 @@ def _iso(value, with_time=True):
 def scheme_id(url):
     m = SCHEME_ID_RE.search(url or "")
     return int(m.group(1)) if m else None
+
+
+def cache_fields(result, checked_at):
+    """Результат parse -> поля справочника по VIN (vin_cache.DTP_FIELDS). Одна функция для ПК (fill_dtp.py)
+    и сервера (tronk.py)."""
+    return {
+        "dtp_status": result["status"],
+        "dtp_count": len(result["accidents"]) if result["status"] == "ok" else None,
+        # компактный JSON: список ДТП (parse), пустой список - «ДТП не найдены»
+        "dtp_accidents": json.dumps(result["accidents"], ensure_ascii=False, separators=(",", ":"))
+        if result["status"] == "ok" else None,
+        "dtp_as_of": result["as_of"],
+        "dtp_checked_at": checked_at,
+    }
 
 
 def parse(raw):
