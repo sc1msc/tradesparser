@@ -376,19 +376,6 @@ def _tronk_on():
         raise HTTPException(status_code=404, detail="TRONK на сервере выключен (HONESTLOT_TRONK)")
 
 
-@app.post("/api/tronk/{kind}")
-def api_tronk_buy(kind: str, payload: TronkPayload, x_import_token: str = Header(default="")):
-    """Пробег (mileage) или ДТП (dtp) по VIN: из справочника бесплатно, остальное - платный запрос TRONK в
-    пределах лимита дня и месячного бюджета (tronk.buy). Пачки идут по одной."""
-    _check_import_token(x_import_token)
-    _tronk_on()
-    if kind not in tronk.KINDS:
-        raise HTTPException(status_code=404, detail="нет такого запроса")
-    if len(payload.vins) > tronk.MAX_VINS_PER_CALL:
-        raise HTTPException(status_code=413, detail=f"не больше {tronk.MAX_VINS_PER_CALL} VIN за запрос")
-    return tronk.buy(kind, payload.vins)
-
-
 @app.get("/api/tronk/spend")
 def api_tronk_spend(since: str = "", x_import_token: str = Header(default="")):
     """Траты TRONK (tronk_spend) с даты since: ПК дописывает серверные строки в свой журнал."""
@@ -409,6 +396,20 @@ def api_tronk_spend_import(payload: SpendPayload, x_import_token: str = Header(d
     _tronk_on()
     added, skipped = tronk.import_pc_rows(payload.rows)
     return {"added": added, "skipped": skipped, "month_spent": round(tronk.month_spent(), 2)}
+
+
+# после /api/tronk/spend: иначе POST /api/tronk/spend попадает сюда (kind="spend")
+@app.post("/api/tronk/{kind}")
+def api_tronk_buy(kind: str, payload: TronkPayload, x_import_token: str = Header(default="")):
+    """Пробег (mileage) или ДТП (dtp) по VIN: из справочника бесплатно, остальное - платный запрос TRONK в
+    пределах лимита дня и месячного бюджета (tronk.buy). Пачки идут по одной."""
+    _check_import_token(x_import_token)
+    _tronk_on()
+    if kind not in tronk.KINDS:
+        raise HTTPException(status_code=404, detail="нет такого запроса")
+    if len(payload.vins) > tronk.MAX_VINS_PER_CALL:
+        raise HTTPException(status_code=413, detail=f"не больше {tronk.MAX_VINS_PER_CALL} VIN за запрос")
+    return tronk.buy(kind, payload.vins)
 
 
 @app.get("/api/source-lots")
