@@ -26,6 +26,8 @@ os.environ.setdefault("HONESTLOT_STATUS_REFRESH", "0")
 os.environ.setdefault("HONESTLOT_ETP_COLLECT", "0")
 # и не ходит в отчёт по VIN (autoteka.py)
 os.environ.setdefault("HONESTLOT_AUTOTEKA", "0")
+# и в ЕФРСБ за итогами торгов (sales.py)
+os.environ.setdefault("HONESTLOT_SALES", "0")
 # сохранённые поиски и уведомления (searches.py) - локально включены для проверки; без токена бота
 # сообщения не уходят (ошибка в логе), без SMTP письма печатаются в лог
 os.environ.setdefault("HONESTLOT_SAVED_SEARCHES", "all")

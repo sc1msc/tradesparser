@@ -203,7 +203,23 @@ def _weekly_summary(now):
         lines.append(f"(учёт расходов недоступен: {e})")
     lines.append(_photo_line())
     lines.append(_users_line())
+    lines.append(_sales_line())
     return "\n".join(lines)
+
+
+def _sales_line():
+    """Строка сводки (с 09.11.2026): за сколько машины уходят с торгов - к рыночной оценке и к первой начальной
+    цене (сервер собирает итоги с ЕФРСБ, sales.py; GET /api/stats/sales)."""
+    api_url = (config.MINIAPP_API_URL or "").rstrip("/")
+    if not api_url or not config.MINIAPP_IMPORT_TOKEN:
+        return "Цены продаж: сервер мини-аппа не настроен."
+    try:
+        r = requests.get(f"{api_url}/api/stats/sales", headers={"X-Import-Token": config.MINIAPP_IMPORT_TOKEN},
+                         timeout=30)
+        r.raise_for_status()
+        return r.json().get("line") or "Цены продаж: нет данных."
+    except (requests.RequestException, ValueError) as e:
+        return f"Цены продаж: счётчик недоступен ({str(e)[:80]})."
 
 
 def _users_line():

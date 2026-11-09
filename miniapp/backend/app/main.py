@@ -33,6 +33,7 @@ API мини-аппа honestlot (FastAPI) + раздача статики фро
   GET    /api/stats/photos       - (ключ импорта) сколько лотов ленты с какими фото (сводка с ПК; report - фото
                                    из отчёта по VIN, autoteka.py)
   GET    /api/stats/users        - (ключ импорта) удержание и кому бот может писать (сводка с ПК, с 06.11.2026)
+  GET    /api/stats/sales        - (ключ импорта) за сколько машины уходят с торгов: к рынку и к начальной цене (sales.py)
   GET    /api/etp-lots           - (ключ импорта) лоты, которые сервер сам собрал с площадок
                                    (etp_collect.py) - ПК дописывает новые в лист lots
   GET    /api/cars, POST /api/cars - (ключ импорта) справочник по VIN (cars.py) - ПК читает и пишет его
@@ -80,7 +81,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import (agg_collect, auth, autoteka, backup, billing, cars, db, docphotos, etp_collect, imgproxy, lots,
-               notify, org_requests, searches, site, source_lots, stats, status_refresh, watchdog)
+               notify, org_requests, sales, searches, site, source_lots, stats, status_refresh, watchdog)
 
 FRONTEND_DIR = os.environ.get("HONESTLOT_FRONTEND_DIR") or os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "frontend"
@@ -98,6 +99,7 @@ async def lifespan(_app):
     notify.start()          # уведомления по сохранённым поискам и избранному (если включены)
     org_requests.start()    # запросы организаторам торгов: письма и ответы (если HONESTLOT_ORG_REQUESTS)
     autoteka.start()        # характеристики и фото по VIN из отчёта (выключить: HONESTLOT_AUTOTEKA=0)
+    sales.start()           # итоги торгов и цены продаж с ЕФРСБ, ночью (выключить: HONESTLOT_SALES=0)
     yield
 
 
@@ -600,6 +602,14 @@ def api_users_stats(x_import_token: str = Header(default="")):
     """Удержание и связь с пользователями (stats.users_summary) - для еженедельной сводки с ПК."""
     _check_import_token(x_import_token)
     return stats.users_summary()
+
+
+@app.get("/api/stats/sales")
+def api_sales_stats(x_import_token: str = Header(default="")):
+    """Итоги торгов с ЕФРСБ (sales.report): цена продажи к рыночной оценке и к начальной цене."""
+    _check_import_token(x_import_token)
+    r = sales.report()
+    return {**r, "text": sales.report_text(r), "line": sales.summary_line()}
 
 
 @app.get("/api/backup")
