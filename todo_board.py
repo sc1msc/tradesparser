@@ -21,6 +21,7 @@ import subprocess
 import sys
 
 PAUSE_RE = re.compile(r"на паузе|отложен|заморож", re.I)
+PAUSE_HEAD = 250  # сколько первых символов карточки смотреть
 DATE_RE = re.compile(r"(?:записано|решено|решили|сделано)\s+(\d{1,2}\.\d{1,2}\.\d{4})", re.I)
 
 
@@ -57,7 +58,8 @@ def parse(text):
 def column(it):
     if it["done"]:
         return "done"
-    if PAUSE_RE.search(it["title"] + " " + it["body"]):
+    # пауза - пометка в начале карточки; «дайджест (на паузе)» в глубине плана карточку не останавливает
+    if PAUSE_RE.search((it["title"] + " " + it["body"])[:PAUSE_HEAD]):
         return "pause"
     sec = it["section"].lower()
     if "высокий" in sec:
