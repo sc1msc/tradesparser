@@ -43,9 +43,12 @@ EXPIRED_LOT_DAYS после окончательного дедлайна (вм�
   "server" - база сервера (miniapp/backend/app/cars.py, GET/POST /api/cars с ключом импорта): читаем
              оттуда, пишем туда и, пока config.VIN_STORE_MIRROR_SHEET, копией в лист (неделя двойной
              записи - на случай отката). Сервер не ответил при чтении - читаем лист (он полный, пока идёт
-             копия) и сообщаем. Не ответил при записи - flush бросает исключение, строки остаются в памяти
-             (_dirty) и пишутся следующей попыткой, как при сбое Google. Сбой одной только копии в лист
-             шаг не роняет.
+             копия) и сообщаем. Запись на сервер - с повторами (SERVER_RETRY_PAUSES: обрыв, таймаут, 5xx).
+             Не ответил и после них (ревью 09.11.2026: до этого один таймаут ронял шаг 2, 4 или 5, а с ним
+             оценку, ДТП и выгрузку - лента в тот день не обновлялась) - шаг НЕ падает: тревога, строки
+             пишутся в лист (копию) и в очередь PENDING_FILE на ПК, до конца прогона сервер больше не
+             дёргаем; следующий прогон досылает очередь первым делом. Сбой одной только копии в лист шаг
+             не роняет.
 Интерфейс VinCache от места хранения не зависит - шаги 2, 4, 5, 7 не меняются.
 
 Разовый перенос уже купленного (при первом запуске):
@@ -55,6 +58,8 @@ EXPIRED_LOT_DAYS после окончательного дедлайна (вм�
   python vin_cache.py --check      (только сверка листа и сервера)
 """
 import datetime
+import json
+import os
 import sys
 import time
 
@@ -66,6 +71,9 @@ import sheets_writer
 
 SHEET_NAME = "vin_cache"
 SERVER_BATCH = 1000   # VIN за один POST /api/cars (сервер принимает до 5000)
+SERVER_RETRY_PAUSES = (5, 30, 60)  # повторы записи на сервер (как sheets_writer.WRITE_RETRY_PAUSES у Google)
+# Строки, не ушедшие на сервер, - дошлются следующим прогоном (в git не хранится, .gitignore)
+PENDING_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vin_cache_pending.json")
 
 MILEAGE_FIELDS = [
     "mileage_probeg_status", "mileage_probeg_km", "mileage_probeg_date",
@@ -153,14 +161,49 @@ def server_load():
     return out
 
 
-def server_save(recs):
-    """{vin: строка справочника} - в базу сервера, пачками. Ошибка - исключение (вызывающий повторит)."""
+def _post_retry(url, headers, payload, sleep=time.sleep):
+    """POST с повторами: обрыв, таймаут и 5xx (сервер перезапускается при выкладке ~15 с) - ещё раз через 5, 30,
+    60 с; 4xx (неверный ключ, слишком большая пачка) - сразу ошибка, повтор не поможет."""
+    for attempt in range(len(SERVER_RETRY_PAUSES) + 1):
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=120)
+            if resp.status_code < 500:
+                resp.raise_for_status()
+                return resp
+            error = requests.HTTPError(f"{resp.status_code} {resp.text[:100]}", response=resp)
+        except (requests.ConnectionError, requests.Timeout) as e:
+            error = e
+        if attempt == len(SERVER_RETRY_PAUSES):
+            raise error
+        print(f"  справочник: сервер не принял запись ({type(error).__name__}), повтор через "
+              f"{SERVER_RETRY_PAUSES[attempt]} с...")
+        sleep(SERVER_RETRY_PAUSES[attempt])
+
+
+def server_save(recs, sleep=time.sleep):
+    """{vin: строка справочника} - в базу сервера, пачками, с повторами. Ошибка после повторов - исключение."""
     url, headers = _server()
     items = list(recs.items())
     for i in range(0, len(items), SERVER_BATCH):
-        resp = requests.post(f"{url}/api/cars", headers=headers, json={"cars": dict(items[i:i + SERVER_BATCH])},
-                             timeout=120)
-        resp.raise_for_status()
+        _post_retry(f"{url}/api/cars", headers, {"cars": dict(items[i:i + SERVER_BATCH])}, sleep)
+
+
+def _load_pending():
+    try:
+        with open(PENDING_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_pending(recs):
+    """Дописать строки в очередь на сервер (свежая версия строки VIN заменяет прежнюю)."""
+    pending = _load_pending()
+    pending.update(recs)
+    tmp = PENDING_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(pending, f, ensure_ascii=False)
+    os.replace(tmp, PENDING_FILE)
 
 
 class VinCache:
@@ -190,6 +233,7 @@ class VinCache:
                 self.row_num[vin] = i
         self.next_row = len(values) + 1 if values else 2
         self._dirty = set()
+        self.server_down = False  # сервер не ответил в этом прогоне - пишем в лист и в очередь PENDING_FILE
         if self.server:
             try:
                 sheet_count = sum(len(v) == 17 for v in self.rows)  # без старого мусора "URL:..."
@@ -198,8 +242,28 @@ class VinCache:
                     print(f"  справочник: в листе {sheet_count} VIN, на сервере {len(self.rows)}")
             except Exception as e:
                 import automation
-                automation.alert(f"Справочник по VIN: сервер не ответил ({e}) - прочитан лист vin_cache (копия). "
+                self.server_down = True
+                automation.alert(f"Справочник по VIN: сервер не ответил ({e}) - прочитан лист vin_cache (копия), "
+                                 f"новые записи - в лист и в очередь на сервер (дошлются следующим прогоном). "
                                  f"Если повторяется - config.VIN_STORE = 'sheet'.")
+            else:
+                self._send_pending()
+
+    def _send_pending(self):
+        """Очередь прошлого прогона (сервер тогда не ответил) - на сервер первым делом. Строки очереди новее
+        серверных: они же и в памяти."""
+        pending = _load_pending()
+        if not pending:
+            return
+        try:
+            server_save(pending)
+        except Exception as e:  # noqa: BLE001 - не ушло снова: очередь остаётся, шаг идёт дальше
+            print(f"  справочник: очередь на сервер ({len(pending)} VIN) снова не ушла: {e}")
+            return
+        for vin, rec in pending.items():
+            self.rows[norm_vin(vin)] = rec
+        os.remove(PENDING_FILE)
+        print(f"  справочник: дослано на сервер из очереди прошлого прогона: {len(pending)} VIN")
 
     # ---------- чтение ----------
 
@@ -274,14 +338,25 @@ class VinCache:
         if not self._dirty:
             return 0
         if self.server:
-            server_save({vin: self.rows[vin] for vin in self._dirty})  # ошибка - _dirty остаётся, повтор позже
-        if self.mirror:
+            recs = {vin: self.rows[vin] for vin in self._dirty}
+            if not self.server_down:
+                try:
+                    server_save(recs)
+                except Exception as e:  # noqa: BLE001 - после повторов: шаг не роняем (ревью 09.11.2026)
+                    import automation
+                    self.server_down = True
+                    automation.alert(f"Справочник по VIN: сервер не принял запись и после повторов ({e}). "
+                                     f"Записи - в лист vin_cache и в очередь, дошлются следующим прогоном.")
+            if self.server_down:
+                _save_pending(recs)
+        if self.mirror or self.server_down:
             try:
                 self._flush_sheet()
             except Exception as e:
                 if not self.server:
                     raise
-                print(f"  справочник: копия в лист vin_cache не записалась ({e}) - на сервере всё есть")
+                print(f"  справочник: копия в лист vin_cache не записалась ({e}) - "
+                      + ("записи в очереди на сервер" if self.server_down else "на сервере всё есть"))
         n = len(self._dirty)
         self._dirty.clear()
         return n
