@@ -19,7 +19,9 @@ JS (ключи без кавычек, строки в одинарных, !0/!1)
 
 Бережно. Фоновый поток в api: проходы в RUN_HOURS по Москве (не в утренний сбор с площадок), не больше
 MAX_PER_PASS страниц за проход, не чаще раза в status_refresh.HOST_MIN_INTERVAL["autoteka.ru"] секунд.
-Порядок: лоты без фото, потом без характеристик, потом остальные открытые лоты ленты. Найденную машину больше
+Порядок: лоты без фото, потом без характеристик или с неуверенной рыночной оценкой (неуверенность от
+UNSURE_ESTIMATE_PERCENT: оценка угадывает модификацию, и коробку отчёт знает лучше - решение владельца
+11.11.2026), потом остальные открытые лоты ленты. Найденную машину больше
 не запрашиваем; «не найдена» - повтор через NOT_FOUND_RETRY_DAYS; сбой - в следующий проход. Вместо страницы
 проверка браузера («Доступ ограничен», антибот Авито) или ответ 403/429/439 - проход останавливается, сбор на
 паузе PAUSE_HOURS, администратору сообщение. Проверку не обходим: ни прокси, ни браузера.
@@ -44,7 +46,7 @@ import threading
 import time
 import urllib.error
 
-from . import db, docphotos, lots, status_refresh
+from . import cars, db, docphotos, lots, status_refresh
 
 MSK = status_refresh.MSK
 HOST = "autoteka.ru"
@@ -55,6 +57,10 @@ NOT_FOUND_RETRY_DAYS = 30     # «не нашли информацию» - сп�
 PAUSE_HOURS = 24              # после проверки браузера / отказа сбор не ходит столько часов
 ALERT_REPEAT_HOURS = 24
 PHOTO_NOTE = "Фото из отчёта"  # подпись на фото (решение владельца 08.11.2026), без названия сервиса
+# Рыночная оценка с такой неуверенностью и выше - отчёт в очередь раньше остальных. 11.11.2026 коробка оценки
+# расходилась с отчётом у 0 из 28 машин при неуверенности до 20%, у 10-13% - от 40%; таких открытых машин без
+# отчёта было 679 из 1036.
+UNSURE_ESTIMATE_PERCENT = 60
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS autoteka (
@@ -323,10 +329,20 @@ def _missing_specs(lot):
     return not all(lot.get(k) for k in ("engine_type", "power", "transmission", "drive", "body_type"))
 
 
+def _unsure(rec):
+    """Рыночная оценка машины (строка справочника cars) с неуверенностью от UNSURE_ESTIMATE_PERCENT."""
+    try:
+        return float(str((rec or {}).get("autoru_uncertainty_percent") or "").replace(",", ".")) \
+            >= UNSURE_ESTIMATE_PERCENT
+    except ValueError:
+        return False
+
+
 def candidates(now):
     """VIN открытых лотов ленты «одна машина», которые пора спросить: сначала лоты без фото, потом без
-    характеристик, потом остальные; внутри - сначала не спрошенные, потом со сбоем."""
+    характеристик или с неуверенной оценкой, потом остальные; внутри - сначала не спрошенные, потом со сбоем."""
     known = {r["vin"]: r for r in conn().execute("SELECT vin, status, checked_at FROM autoteka")}
+    estimates = cars.all_cars()
     order = {}
     for lot in lots.load():
         vin = lot.get("car")
@@ -336,7 +352,8 @@ def candidates(now):
         if row and (row["status"] == "ok" or (row["status"] == "not_found"
                                               and not _older_than(row["checked_at"], now, NOT_FOUND_RETRY_DAYS))):
             continue
-        rank = (0 if not lot["photo_sets"] else 1 if _missing_specs(lot) else 2, 1 if row else 0)
+        rank = (0 if not lot["photo_sets"] else 1 if _missing_specs(lot) or _unsure(estimates.get(vin)) else 2,
+                1 if row else 0)
         order[vin] = min(order.get(vin, rank), rank)
     return [vin for vin, _ in sorted(order.items(), key=lambda x: x[1])]
 
