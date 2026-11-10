@@ -33,6 +33,7 @@ from google.oauth2.service_account import Credentials
 
 import bidding_schedule
 import config
+import feed_build
 import lot_metrics
 import vin_cache
 import sheets_writer
@@ -42,7 +43,9 @@ SOURCE_SHEET = "lots_processed"
 TARGET_SHEET = "lots_current_month"
 
 DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
-WINDOW_DAYS = 60  # 03.11.2026: было 30
+# 60 дней с 03.11.2026 (было 30); значение - в feed_build.py: то же окно у сервера, который собирает ленту
+# из своей базы (шаг 5 переезда сбора в базу сервера, TODO.md).
+WINDOW_DAYS = feed_build.WINDOW_DAYS
 
 # Эти колонки собираются заново каждый раз из lots_processed (должны
 # совпадать с его шапкой). Всё остальное, что дописано в лист другими

@@ -50,7 +50,8 @@ API мини-аппа honestlot (FastAPI) + раздача статики фро
   POST   /api/lot-status         - (ключ импорта) статусы, перечитанные с сайта
   POST   /api/import             - загрузка лотов с ПК (export_to_miniapp.py),
                                    защищён ключом X-Import-Token
-                                   (переменная окружения HONESTLOT_IMPORT_TOKEN)
+                                   (переменная окружения HONESTLOT_IMPORT_TOKEN); после неё - сверка с лентой,
+                                   которую сервер собирает из своей базы в тени (feed_shadow.py, шаг 5а переезда)
   /api/pay/*, /pay/             - подписка Pro: оплата на сайте, автопродление, отмена
                                    (billing.py; выключено, пока HONESTLOT_PAYMENTS_ENABLED не "1")
   GET    /api/backup             - (ключ импорта) свежая копия базы для ПК;
@@ -84,7 +85,7 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import (agg_collect, auth, autoteka, backup, billing, cars, db, docphotos, etp_collect, imgproxy, lots,
+from . import (agg_collect, auth, autoteka, backup, billing, cars, db, docphotos, etp_collect, feed_shadow, imgproxy, lots,
                notify, org_requests, sales, searches, site, source_lots, stats, status_refresh, tronk, watchdog)
 
 FRONTEND_DIR = os.environ.get("HONESTLOT_FRONTEND_DIR") or os.path.join(
@@ -481,6 +482,7 @@ def api_import(payload: ImportPayload, x_import_token: str = Header(default=""),
     imported, hidden = db.import_lots(payload.lots, _now_iso())
     lots.invalidate()
     notify.kick()  # новые лоты - сразу проход уведомлений по сохранённым поискам
+    feed_shadow.kick()  # лента из базы сервера в тени: сверка с только что пришедшей лентой ПК (шаг 5а)
     return {"imported": imported, "left_source": hidden}
 
 

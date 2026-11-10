@@ -105,7 +105,8 @@ DELAY_BETWEEN_DTP_REQUESTS = 0.3
 #   2) грубая оценка по году выпуска - ТОЛЬКО если пробега нет ни с
 #      карточки лота, ни из TRONK (evaluate_autoru_browser.py,
 #      evaluate_avito_browser.py).
-ANNUAL_MILEAGE_KM = 16600
+# Значение - в feed_build.py (общий модуль ПК и сервера: сервер собирает ленту и сам, шаг 5 переезда).
+from feed_build import ANNUAL_MILEAGE_KM  # noqa: E402  (16600)
 
 # --- Оценка на Авито через эмуляцию браузера (evaluate_avito_browser.py) ---
 # Не деньги, но всё равно защита от бана: жёсткий лимит лотов за один запуск.
@@ -124,12 +125,12 @@ AUTORU_HEADLESS = False  # см. комментарий выше про Avito - 
 # Сколько дней оценка Авто.ру из справочника по VIN (vin_cache.py) годится
 # для того же автомобиля в новом лоте. Старше - лот оценивается заново:
 # рынок за несколько месяцев заметно меняется.
-AUTORU_ESTIMATE_TTL_DAYS = 60
+from feed_build import AUTORU_ESTIMATE_TTL_DAYS  # noqa: E402  (60; значение - в feed_build.py, общем с сервером)
 # Авто.ру не опознал машину вовсе (no_price без марки) - спросить снова через столько дней, а не через
 # AUTORU_ESTIMATE_TTL_DAYS: 11-12.10.2026 форма два дня отдавала пустой ответ на все машины, и около 40 лотов
 # (Camry, Sorento, Logan...) остались без оценки до декабря. Машина, которую Авто.ру правда не знает, стоит
 # один запрос раз в две недели.
-AUTORU_UNKNOWN_TTL_DAYS = 14
+from feed_build import AUTORU_UNKNOWN_TTL_DAYS  # noqa: E402  (14; значение - в feed_build.py)
 # Где живёт справочник по VIN (vin_cache.py), шаг 1 переезда сбора в базу сервера (04.11.2026, TODO.md):
 # "sheet" - лист vin_cache (как было); "server" - база сервера (GET/POST /api/cars), лист - копия, пока
 # VIN_STORE_MIRROR_SHEET (неделя двойной записи, потом лист станет только отображением). Переключать на

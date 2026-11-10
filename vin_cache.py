@@ -67,6 +67,7 @@ import gspread
 import requests
 
 import config
+import feed_build
 import sheets_writer
 
 SHEET_NAME = "vin_cache"
@@ -280,12 +281,9 @@ class VinCache:
     def autoru(self, vin, ttl_days, now=None):
         """Поля оценки Авто.ру, если она есть и моложе ttl_days, иначе None."""
         rec = self.get(vin)
-        if not rec or (rec.get("autoru_status") or "").strip() not in AUTORU_FINAL:
-            return None
-        checked = _parse_dt(rec.get("autoru_checked_at"))
-        if rec.get("autoru_status", "").strip() == "no_price" and not (rec.get("autoru_mark") or "").strip():
-            ttl_days = min(ttl_days, config.AUTORU_UNKNOWN_TTL_DAYS)
-        if checked is None or (now or datetime.datetime.now()) - checked > datetime.timedelta(days=ttl_days):
+        # правило годности - в feed_build.autoru_valid: то же у сервера, который собирает ленту из своей базы
+        if not rec or not feed_build.autoru_valid(rec, now or datetime.datetime.now(), ttl_days,
+                                                  config.AUTORU_UNKNOWN_TTL_DAYS):
             return None
         return {f: rec.get(f, "") for f in AUTORU_FIELDS}
 

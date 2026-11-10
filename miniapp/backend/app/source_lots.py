@@ -171,6 +171,16 @@ def set_details(lot_id, details, now_iso):
             return True
 
 
+def set_dup(lot_id, dup_of, now_iso):
+    """Пометить листинг повтором (dup_of - номер основного) или снять пометку (None): повтор закрытых торгов -
+    это новые торги той же машины (agg_collect.recheck_dups)."""
+    with db._lock:
+        c = conn()
+        with c:
+            c.execute("UPDATE source_lots SET dup_of = ?, updated_at = ? WHERE lot_id = ?",
+                      (str(dup_of) if dup_of else None, now_iso, str(lot_id)))
+
+
 def import_rows(items, now_iso):
     """Перенос с ПК (found_by = sheet). -> {added, updated, kept, skipped}: kept - строку уже нашёл сервер
     (её не трогаем), skipped - нет номера или неизвестный источник."""

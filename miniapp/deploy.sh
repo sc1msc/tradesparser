@@ -11,7 +11,7 @@ set -euo pipefail
 HOST="${HONESTLOT_HOST:-honestlot@84.201.144.182}"
 cd "$(git rev-parse --show-toplevel)"
 # общие модули из корня репозитория - тот же список, что COPY в miniapp/backend/Dockerfile
-SHARED="lot_metrics.py bidding_schedule.py etp_status.py etp_lots.py parse_lot.py nextjs_json.py parse_search.py collect_rules.py tronk_mileage.py tronk_dtp.py"
+SHARED="lot_metrics.py bidding_schedule.py etp_status.py etp_lots.py parse_lot.py nextjs_json.py parse_search.py collect_rules.py tronk_mileage.py tronk_dtp.py title_parse.py feed_build.py"
 
 if ! git diff --quiet HEAD -- $SHARED miniapp; then
   echo "Внимание: есть незакоммиченные правки в miniapp/ или в общих модулях ($SHARED) - они НЕ будут выложены."

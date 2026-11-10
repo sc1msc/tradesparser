@@ -69,7 +69,6 @@ import datetime
 import glob
 import json
 import os
-import re
 import sqlite3
 import sys
 import time
@@ -79,12 +78,11 @@ import requests
 from google.oauth2.service_account import Credentials
 
 import automation
-import bidding_schedule
 import collect_rules
 import config
 import etp_lots
 import etp_status
-import lot_metrics
+import feed_build
 import main
 import parse_lot
 import vin_cache
@@ -103,16 +101,9 @@ BACKUP_KEEP = 7
 LotNotFound = parse_lot.LotNotFound
 
 
-def _to_int(value):
-    """Числа в листе - текст, десятичный разделитель - запятая ('23,5'),
-    разделителя тысяч нет. Пустое/мусор -> None."""
-    s = str(value or "").strip().replace(" ", "").replace(" ", "").replace(",", ".")
-    if not s:
-        return None
-    try:
-        return int(round(float(s)))
-    except ValueError:
-        return None
+# Сборка лота для мини-аппа - в feed_build.py (с 10.11.2026: общая с сервером, который собирает ленту из
+# своей базы, шаг 5 переезда - TODO.md); здесь - те же функции под старыми именами.
+_to_int = feed_build._to_int
 
 
 def _load_cache():
@@ -139,13 +130,7 @@ def fetch_details(url, session):
     return parse_lot.lot_details(main.fetch(url, session))
 
 
-def lot_id_of(row):
-    """Номер лота строки листа: колонка lot_id; в lots_current_month её нет - из ссылки: у лотов
-    агрегатора /lot/<номер>, у лотов с площадок - по адресу страницы на площадке (etp_lots)."""
-    lot_id = str(row.get("lot_id") or "").strip()
-    if lot_id.isdigit():
-        return lot_id
-    return etp_lots.listing_id_from_url(row.get("url"))
+lot_id_of = feed_build.lot_id_of  # номер лота строки листа: колонка lot_id, иначе из ссылки
 
 
 _hours_since = collect_rules.hours_since
@@ -216,21 +201,8 @@ def read_sheet(name=SOURCE_SHEET):
     return [dict(zip(header, row + [""] * (len(header) - len(row)))) for row in values[1:]]
 
 
-def _sheet_periods(text):
-    """bidding_periods из листа ('[[bid_end, price], ...]') -> список пар."""
-    try:
-        pairs = json.loads(text) if text else []
-    except ValueError:
-        return []
-    return [p for p in pairs if isinstance(p, list) and len(p) == 2]
-
-
-def _mileage_source(row, mileage, estimated):
-    """lot / report / estimate / None. TRONK спрашивают только у лотов без пробега в описании
-    (fill_missing_mileage.py), поэтому статус ok - пробег из отчёта."""
-    if mileage is None:
-        return "estimate" if estimated is not None else None
-    return "report" if (row.get("mileage_probeg_status") or "").strip() == "ok" else "lot"
+_sheet_periods = feed_build._sheet_periods
+_mileage_source = feed_build._mileage_source
 
 
 def read_dtp():
@@ -247,156 +219,8 @@ def read_dtp():
     return {(r.get("vin") or "").strip().upper(): r for r in rows if (r.get("dtp_status") or "").strip() == "ok"}
 
 
-def _letters(value):
-    return re.sub(r"[^A-ZА-ЯЁ]", "", (value or "").upper())
-
-
-# Марки одной группы: в ГИБДД машину записывают под маркой концерна (TANK 500 - «GREAT WALL», BELGEE X50 -
-# «GEELY», 29.10.2026). Ключи и значения - как после _letters.
-BRAND_GROUPS = {
-    "TANK": "GREATWALL", "HAVAL": "GREATWALL", "WEY": "GREATWALL",
-    "BELGEE": "GEELY", "LANDROVER": "ROVER", "LADA": "VAZ",
-}
-
-
-def _same_brand(marka, brand, accident_model=None, model=None):
-    """ДТП из ответа TRONK - той же машины, что в лоте? Модель у TRONK бывает обобщённой («Прочие
-    модели Mazda»), поэтому сверяем марку, и мягко: расхождение - только когда обе латиницей и ни одна
-    не начинается с другой («ВАЗ» против «LADA» не сравниваем). Та же машина и когда марки одной группы
-    (BRAND_GROUPS) и когда модель лота есть в марке или модели ДТП: в ГИБДД пишут модель в поле марки
-    («ASTRA» у Opel Astra) или марку сборщика («HINDUSTAN» Lancer, «FAW» A6, «GEELY» Belgee X50)."""
-    a, b = _letters(marka), _letters(brand)
-    if not a or not b or not (a.isascii() and b.isascii()):
-        return True
-    if a.startswith(b[:4]) or b.startswith(a[:4]):
-        return True
-    if BRAND_GROUPS.get(a, a) == BRAND_GROUPS.get(b, b):
-        return True
-    # модель лота («ASTRA», «X50», «A6», код «SANTA_FE») в марке или модели ДТП; не из одних цифр.
-    # Короткие («X5», «A6») - только словом целиком, длинные («SANTAFE») - и слитно с соседним словом
-    text = f"{marka} {accident_model or ''}".upper()
-    m = re.sub(r"[^A-ZА-ЯЁ0-9]", "", (model or "").upper())
-    if len(m) < 2 or m.isdigit():
-        return False
-    return m in re.findall(r"[A-ZА-ЯЁ0-9]+", text) or (len(m) >= 4 and m in re.sub(r"[^A-ZА-ЯЁ0-9]", "", text))
-
-
-def dtp_payload(rec, brand, model=None):
-    """Строка справочника -> {count, as_of, accidents: [{date, type, region, scheme}]} или None (нет данных).
-    ДТП чужой марки (опечатка в VIN у организатора) отбрасываем; если отброшены все - «нет данных»,
-    а не «ДТП не найдены»."""
-    if not rec:
-        return None
-    try:
-        accidents = json.loads(rec.get("dtp_accidents") or "[]")
-    except ValueError:
-        return None
-    kept = [a for a in accidents if _same_brand(a.get("marka"), brand, a.get("model"), model)]
-    if accidents and not kept:
-        return None
-    return {
-        "count": len(kept),
-        "as_of": (rec.get("dtp_as_of") or "")[:10] or None,
-        "accidents": [{k: a.get(k) for k in ("date", "type", "region", "scheme")} for a in kept],
-    }
-
-
-def build_lot(row, details, damage=None, dtp=None):
-    lot_id = lot_id_of(row)
-    # Пробег больше lot_metrics.MAX_PLAUSIBLE_MILEAGE_KM - ошибка источника:
-    # показываем оценку по году (как и оценивает такой лот Авто.ру).
-    mileage = lot_metrics.plausible_mileage(row.get("mileage_km"))
-    estimated = lot_metrics.plausible_mileage(row.get("estimated_mileage"))
-    d = details or {}
-    periods = _sheet_periods(row.get("bidding_periods")) or [
-        [p.get("bid_end") or p.get("end"), p.get("price")] for p in d.get("periods") or []
-        if p.get("bid_end") or p.get("end")
-    ]
-    trade_form = d.get("trade_form")
-    is_public_offer = bool(periods) or bool(d.get("is_public_offer")) or bidding_schedule.is_public_offer(trade_form)
-    if periods:
-        # окончательный дедлайн: end_bid_time с карточки (не меняется) против
-        # конца графика; без кэша - applications_end листа (текущий период)
-        applications_end = bidding_schedule.final_deadline(
-            d.get("applications_end") or row.get("applications_end"), json.dumps(periods))
-    else:
-        applications_end = row.get("applications_end") or d.get("applications_end")
-    lot = {
-        "lot_id": lot_id,
-        "url": row.get("url"),
-        "title": row.get("title"),
-        # autoru_mark/autoru_model - чистые названия ("KIA", "SOLARIS"); brand/name
-        # (Autodoc или разбор title) бывают вида "Audi A6 Av. 2,0 TDI" или кусок
-        # фразы - только как запасной вариант. Дочистка - в бэкенде (lots.py).
-        "brand": row.get("autoru_mark") or row.get("brand"),
-        "model": row.get("autoru_model") or row.get("name"),
-        # откуда марка/модель и что было разобрано из названия: бэкенд по лотам
-        # с Авто.ру собирает словарь моделей и привязывает к нему модели лотов
-        # без оценки ("Фокус", "219010 Granta" -> Focus, Granta), см. lots.py
-        "model_source": "autoru" if row.get("autoru_mark") else "title",
-        "title_brand": row.get("brand") or None,
-        "title_model": row.get("name") or None,
-        "year": _to_int(row.get("year")) or _to_int(row.get("autoru_year")),
-        "vin": row.get("vin") or None,
-        "plate": row.get("plate") or None,
-        # Настоящий пробег (лот / TRONK) важнее оценки по году выпуска;
-        # оценку показываем со значком "~".
-        "mileage_km": mileage if mileage is not None else estimated,
-        "mileage_estimated": mileage is None and estimated is not None,
-        # откуда пробег: lot - из описания лота, report - показание из отчёта TRONK, пересчитанное на
-        # сегодня (+ANNUAL_MILEAGE_KM в год), estimate - расчёт по году выпуска; дата показания отчёта
-        "mileage_source": _mileage_source(row, mileage, estimated),
-        "mileage_record_date": (row.get("mileage_probeg_date") or "")[:10] or None
-        if _mileage_source(row, mileage, estimated) == "report" else None,
-        "price_start": _to_int(row.get("price_start")),
-        "price_current": _to_int(row.get("price_current")),
-        "region": row.get("region") or None,
-        "trade_form": trade_form,
-        "is_public_offer": is_public_offer,
-        "status": row.get("status") or d.get("status"),
-        "platform": d.get("platform") or row.get("platform") or None,
-        # ссылка на лот на ЭТП (карточки, скачанные до 15.10.2026, - без неё); устаревшие (старый поиск
-        # Профита) - в рабочий вид
-        "etp_url": etp_status.normalize_etp_url(d.get("etp_url") or row.get("etp_url")) or None,
-        "efrsb_url": d.get("efrsb_url"),
-        "applications_end": applications_end,
-        "bidding_start": row.get("bidding_start") or None,
-        "periods": periods,
-        # Если карточку скачать не удалось - хотя бы первое фото из таблицы.
-        "photos": d.get("photos") or ([{"full": row["photo_url"], "thumb": row["photo_url"]}]
-                                      if row.get("photo_url") else []),
-        # карточки в кэше, скачанные до 29.10.2026, хранят описание ЦДТ с HTML - снимаем и здесь
-        "description": lot_metrics.description_text(d.get("description")),
-        "autoru_price_low": _to_int(row.get("autoru_price_low")),
-        "autoru_price_high": _to_int(row.get("autoru_price_high")),
-        "autoru_owners": _to_int(row.get("autoru_owners_count")),
-        # характеристики модификации по данным оценки (autoru_valuation.parse_specs)
-        "engine_type": row.get("autoru_engine_type") or None,
-        "displacement": _to_int(row.get("autoru_displacement")),
-        "power": _to_int(row.get("autoru_power")),
-        "drive": row.get("autoru_drive") or None,
-        "transmission": row.get("autoru_transmission") or None,
-        # кузов - только из оценки (код Авто.ру и подпись), разбор из текста не делаем: типы дублировались бы
-        "body_type": row.get("autoru_body_type") or None,
-        "body": row.get("autoru_body") or None,
-        "estimate_uncertain": lot_metrics.estimate_is_uncertain(
-            row.get("autoru_uncertainty_percent"), row.get("autoru_status")),
-        # тип лота из листа (по title + описанию из lots); если колонки ещё
-        # нет - считаем сами по title и описанию из карточки
-        "lot_kind": row.get("lot_kind") or lot_metrics.lot_kind(
-            (row.get("title") or "") + " " + (d.get("description") or "")),
-        # проверка фото (check_damage_photos.py): total - тотальные повреждения,
-        # мини-апп прячет такие лоты галочкой "Скрыть битые"
-        "photo_verdict": (damage or {}).get("verdict"),
-        "photo_signs": (damage or {}).get("signs") or [],
-    }
-    # ДТП по VIN (fill_dtp.py -> vin_cache): None - не проверяли или данных нет; count 0 - «ДТП не найдены».
-    # Справочник не прочитался (dtp is None) - поля нет вовсе: сервер оставит прежнее значение.
-    if dtp is not None:
-        lot["dtp"] = dtp_payload(dtp.get((row.get("vin") or "").strip().upper()),
-                                 row.get("autoru_mark") or row.get("brand"),
-                                 row.get("autoru_model") or row.get("name"))
-    return lot
+dtp_payload = feed_build.dtp_payload
+build_lot = feed_build.build_lot
 
 
 def refresh_watchlist(api_url, token, session, cache):

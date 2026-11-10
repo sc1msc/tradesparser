@@ -10,7 +10,9 @@ etp_lots.Dedup - чтобы два сборщика находили одно и
   1) лоты, собранные сервером с площадок (таблица etp_lots, etp_collect.py), -> в source_lots то, чего там
      нет (как main.pull_etp_lots): лот с закрытыми торгами или прошедшим сроком не заносится, повтор уже
      известного лота (тот же адрес на ЭТП, тот же VIN у открытого лота, то же название и цена) - строкой-
-     повтором (dup_of); у известных - свежие подробности;
+     повтором (dup_of); у известных - свежие подробности. Повторы ищутся по текущему статусу листингов
+     (feed_shadow.current_records: статус из подробностей и проверки статусов, а не из строки первого чтения), и
+     повтор, чей «основной» лот закрылся, снова становится листингом (recheck_dups) - машину выставили заново;
   2) поиск агрегатора «Легковой транспорт, Москва и область» (collect_rules.SEARCH_PARAMS, до MAX_PAGES
      страниц), затем машины без подкатегории (поиск «VIN» без категории, collect_rules.uncategorized_car);
      новый лот - карточка: строка листа (collect_rules.new_lot_row) и подробности для мини-аппа
@@ -23,7 +25,9 @@ etp_lots.Dedup - чтобы два сборщика находили одно и
      описание; сначала самые старые, не больше REFRESH_PER_PASS за проход); страница без лота
      (parse_lot.LotNotFound) - отметка проверки в подробностях, после двух проверок с разницей
      GHOST_CONFIRM_HOURS лот - призрак (collect_rules.is_ghost; в ленту из source_lots он не пойдёт, как на ПК
-     не выгружается). Лоту с площадки без фото нужны фото того же лота у агрегатора (source_lots.borrowed_photos):
+     не выгружается). Свежий лот без фото перечитывается раньше, раз в PHOTO_RETRY_HOURS первые PHOTO_RETRY_DAYS
+     дней (photos_may_come): агрегатор добавляет фото через несколько часов после публикации.
+     Лоту с площадки без фото нужны фото того же лота у агрегатора (source_lots.borrowed_photos):
      если у его повторов агрегатора фото нет, карточка самого свежего повтора перечитывается тоже раз в
      DETAILS_REFRESH_DAYS (как export_to_miniapp.borrow_aggregator_photos).
 «Новых лотов нет» (как main.py на ПК): поиск отвечает, но новых листингов агрегатора (и повторов) нет
@@ -58,7 +62,7 @@ import etp_status
 import parse_lot
 import parse_search
 
-from . import db, etp_collect, source_lots, status_refresh
+from . import db, etp_collect, feed_shadow, source_lots, status_refresh
 
 MSK = status_refresh.MSK
 RUN_HOURS = (6, 13, 19)
@@ -68,6 +72,12 @@ ALERT_REPEAT_HOURS = 24
 # Подробностей за проход (сначала самые старые): открытых лотов агрегатора ~1000, раз в 7 дней - ~150 в сутки
 # на три прохода; 2 с паузы на карточку - до 10 минут. Первый проход после выкладки дочитает остальное за сутки.
 REFRESH_PER_PASS = 200
+# Свежий лот агрегатора без фото перечитывается раньше, чем через DETAILS_REFRESH_DAYS: агрегатор добавляет
+# фото через несколько часов после публикации. 10.11.2026 сверка лент показала 5 лотов, которые сервер прочитал в
+# день публикации в 13:00 и 19:00 без фото, а ПК на следующее утро - уже с фото; без этого они стояли бы без
+# фото неделю. Первые PHOTO_RETRY_DAYS дней - не чаще раза в PHOTO_RETRY_HOURS.
+PHOTO_RETRY_DAYS = 3
+PHOTO_RETRY_HOURS = 12
 
 _lock = threading.Lock()  # проход из потока и вручную не идут одновременно
 
@@ -139,12 +149,26 @@ def _agg_url(row):
     return row["data"].get("url") or f"https://{etp_status.AGGREGATOR_HOST}/lot/{row['lot_id']}"
 
 
+def photos_may_come(row, naive):
+    """Свежий лот агрегатора без фото, который пора перечитать ради фото (PHOTO_RETRY_DAYS, PHOTO_RETRY_HOURS)."""
+    details = row["details"] or {}
+    if details.get("photos") or details.get("not_found_checks") or details.get("error"):
+        return False
+    seen = collect_rules._naive_dt(row["first_seen_at"])
+    fetched = collect_rules._naive_dt(details.get("fetched_at"))
+    if seen is None or fetched is None:
+        return False
+    return naive - seen <= datetime.timedelta(days=PHOTO_RETRY_DAYS) and \
+        naive - fetched >= datetime.timedelta(hours=PHOTO_RETRY_HOURS)
+
+
 def refresh_targets(now, rows=None):
     """Чьи подробности перечитать: [(строка source_lots, "borrow" | "refresh")] - сначала повторы агрегатора для
-    фото лотам с площадок без фото, затем открытые лоты агрегатора, самые старые подробности первыми."""
+    фото лотам с площадок без фото, затем свежие лоты агрегатора без фото (photos_may_come), затем открытые
+    лоты агрегатора, самые старые подробности первыми."""
     naive = _naive(now)
     rows = source_lots.all_rows() if rows is None else rows
-    dups, refresh, etp_without_photos = {}, [], []
+    dups, refresh, young, etp_without_photos = {}, [], [], []
     for r in rows:
         if r["dup_of"]:
             if r["source"] == "aggregator":
@@ -157,6 +181,8 @@ def refresh_targets(now, rows=None):
         if r["source"] == "aggregator":
             if collect_rules.details_due(r["details"], naive):
                 refresh.append(r)
+            elif photos_may_come(r, naive):
+                young.append(r)
         elif not details.get("photos"):
             etp_without_photos.append(r["lot_id"])
     borrow = []
@@ -168,7 +194,7 @@ def refresh_targets(now, rows=None):
         if collect_rules.details_due(newest["details"], naive):
             borrow.append(newest)
     refresh.sort(key=lambda r: (r["details"] or {}).get("fetched_at") or "")
-    return [(r, "borrow") for r in borrow] + [(r, "refresh") for r in refresh]
+    return [(r, "borrow") for r in borrow] + [(r, "refresh") for r in young + refresh]
 
 
 def refresh_details(now, get=status_refresh.fetch, sleep=time.sleep, alert=print, limit=REFRESH_PER_PASS):
@@ -214,7 +240,7 @@ def merge_etp(now, stamp):
     """Шаг 1 прохода: лоты с площадок (etp_lots) -> source_lots. -> Counter итогов."""
     st = collections.Counter()
     known = source_lots.ids()
-    dedup = etp_lots.Dedup(source_lots.records(), _naive(now))
+    dedup = etp_lots.Dedup(feed_shadow.current_records(), _naive(now))
     for it in etp_collect.export(now):
         lot_id = str(it.get("lot_id") or "")
         if not lot_id:
@@ -241,6 +267,37 @@ def merge_etp(now, stamp):
     return st
 
 
+def recheck_dups(now, stamp):
+    """Повторы, у которых «основной» лот закрылся: это уже не повтор, а новые торги той же машины (её
+    выставили снова) - строка становится обычным листингом. На ПК так выходит само: лот с площадки, отсеянный
+    как повтор, в лист не пишется и в следующий прогон проверяется заново, уже против закрытого лота. Здесь
+    повторы хранятся, поэтому каждый проход проверяем открытые повторы заново, теми же правилами
+    (etp_lots.Dedup): лот с площадки - против всех листингов, лот агрегатора - против лотов с площадок. Повтор
+    по адресу на ЭТП (те же торги) остаётся повтором всегда. -> [номера строк, ставших листингами]."""
+    naive = _naive(now)
+    rows = source_lots.all_rows()
+    current = feed_shadow.current_records(rows=rows)
+    dedups = {"etp": etp_lots.Dedup(current, naive),
+              "aggregator": etp_lots.Dedup([r for r in current if etp_lots.is_etp_lot_id(r["lot_id"])], naive)}
+    live = feed_shadow._feed_rows()  # повтор сервера может быть лотом ленты ПК - тогда у него есть свой статус
+    promoted = []
+    for r in rows:
+        if not r["dup_of"] or not r["data"].get("title"):
+            continue  # повтор, перенесённый с ПК без строки (etp_duplicates.json), проверить нечем
+        row, _ = feed_shadow.current_state(r["data"], r["details"], live.get(r["lot_id"]))
+        if bidding_schedule.is_closed_status(row.get("status")) or collect_rules.final_deadline_passed(
+                row.get("applications_end"), row.get("bidding_periods"), naive):
+            continue
+        row["lot_id"] = r["lot_id"]
+        if dedups[r["source"]].find(row)[0]:
+            continue
+        source_lots.set_dup(r["lot_id"], None, stamp)
+        for d in dedups.values() if r["source"] == "etp" else (dedups["etp"],):
+            d.add(row)
+        promoted.append(r["lot_id"])
+    return promoted
+
+
 class _Pass:
     """Состояние одного прохода по поиску агрегатора."""
 
@@ -249,7 +306,7 @@ class _Pass:
         self.get, self.sleep = get, sleep
         self.known = source_lots.ids()
         self.expired = state.setdefault("expired", {})
-        self.from_etp = etp_lots.Dedup(source_lots.records("etp"), _naive(now))
+        self.from_etp = etp_lots.Dedup(feed_shadow.current_records("etp"), _naive(now))
         self.cards = collect_rules.CardFailures("Сбор агрегатора на сервере, новые лоты", alert)
         self.st = collections.Counter()
         self.new_ids = []
@@ -361,6 +418,7 @@ def _run(now, get, sleep, send, max_pages, extra_pages, refresh):
                               repeat_hours=ALERT_REPEAT_HOURS, send=send)
 
     etp = merge_etp(now, _stamp())
+    etp["promoted"] = len(recheck_dups(now, _stamp()))
     p = _Pass(now, state, get, sleep, alert)
     pages, error, first = p.search(collect_rules.SEARCH_PARAMS, max_pages or collect_rules.MAX_PAGES)
     extra = (0, None, None)
@@ -392,7 +450,8 @@ def _run(now, get, sleep, send, max_pages, extra_pages, refresh):
              "details": dict(details), "no_new_days": stale}
     state["last_pass"] = stats
     save_state(state)
-    print(f"[сбор агрегатора] проход {now:%d.%m %H:%M}: с площадок новых {etp['new']}, повторов {etp['dup']}; "
+    print(f"[сбор агрегатора] проход {now:%d.%m %H:%M}: с площадок новых {etp['new']}, повторов {etp['dup']}, "
+          f"повторов закрытых торгов снова в листингах {etp['promoted']}; "
           f"агрегатор - страниц {pages}+{extra[0]}, новых {p.st['new']}, повторов лотов с площадок {p.st['dup']}, "
           f"с прошедшим сроком {p.st['expired']}, сбоев карточек {p.st['card_fail']}; подробности - перечитано "
           f"{details['refreshed']}, фото лотам с площадок {details['borrowed']}, лота нет на странице "
