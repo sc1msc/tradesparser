@@ -309,8 +309,13 @@ def lot_kind(text):
 # электро не ищем: «ГАЗель», «электростеклоподъёмники».
 _DISP_L_RE = re.compile(r"(?<![\d.,])([0-6][.,]\d{1,2})\s*(?:Л\b|Л\.|ЛИТР|L\b)")
 _NOT_DISP_RE = re.compile(r"РАСХОД|МАСЛ|ТОПЛИВ|БЕНЗИН\w*\s+В\s+БАКЕ|БАК|ЖИДКОСТ|АНТИФРИЗ|ОХЛАЖДА")
-_DISP_CC_RE = re.compile(r"(?<!\d)(\d{3,4})(?:[.,]\d)?\s*(?:СМ\s*3|СМ³|КУБ\.?\s*СМ|СМ\.?\s*КУБ|CM3|CC\b)")
-_DISP_CC_AFTER_RE = re.compile(r"(?:КУБ\.?\s*СМ|СМ\.?\s*КУБ|СМ3|СМ³)\.?\s*[:\-]?\s*(\d{3,4})(?:[.,]\d)?(?!\d)")
+# Кубические сантиметры пишут и с пробелом между тысячами: «объем двигателя - 2 894 куб. см.» (Porsche Cayenne,
+# лот 7215610, 11.11.2026: бралось «894» - 0,9 л - и перебивало верные 2,9 л оценки). «894» сразу после
+# одиночной цифры с пробелом - хвост такого числа, отдельно не берём; «2019 1598 см3» - 1598, как раньше.
+_CC_NUM = r"(\d[ \u00a0]\d{3}|\d{3,4})"
+_DISP_CC_RE = re.compile(r"(?<!\d)(?<!(?<!\d)\d[ \u00a0])" + _CC_NUM +
+                         r"(?:[.,]\d)?\s*(?:СМ\s*3|СМ³|КУБ\.?\s*СМ|СМ\.?\s*КУБ|CM3|CC\b)")
+_DISP_CC_AFTER_RE = re.compile(r"(?:КУБ\.?\s*СМ|СМ\.?\s*КУБ|СМ3|СМ³)\.?\s*[:\-]?\s*" + _CC_NUM + r"(?:[.,]\d)?(?!\d)")
 _POWER_RE = re.compile(r"(?<![\d.,])(\d{2,3})(?:[.,]\d+)?\s*(?:Л\.?\s*С\b|Л\.?\s*С\.|ЛС\b|Л/С|HP\b)")
 _POWER_AFTER_RE = re.compile(r"(?<!/)(?<!/\s)Л\.?\s*С\.?\s*(?:\(\s*КВТ\s*\))?\s*[:\-]\s*(\d{2,3})(?:[.,]\d+)?(?!\d)")
 # «кВт/л.с.: 104(141)» - сначала киловатты, в скобках лошадиные силы
@@ -340,7 +345,7 @@ def specs_from_text(text):
     disp = [round(float(m.group(1).replace(",", ".")) * 1000) for m in _DISP_L_RE.finditer(t)
             if not _NOT_DISP_RE.search(t[max(0, m.start() - 30):m.start()])
             and not re.match(r"\.?\s*(НА|В)\s", t[m.end():m.end() + 5])]
-    disp += [int(m) for m in _DISP_CC_RE.findall(t) + _DISP_CC_AFTER_RE.findall(t)]
+    disp += [int(re.sub(r"\D", "", m)) for m in _DISP_CC_RE.findall(t) + _DISP_CC_AFTER_RE.findall(t)]
     # объём из литров округляем как в объявлениях (1.6 л = 1598 см³): сравниваем по десятым литра
     disp = [d for d in disp if 600 <= d <= 7000]
     disp_l = _one(round(d / 100) for d in disp)
