@@ -558,21 +558,6 @@ def _guess_contradicts_title(estimate_model, title_model):
 
 
 SPEC_FIELDS = ("engine_type", "displacement", "power", "drive", "transmission")
-# «АКПП»/«автомат» в лоте пишут и про вариатор с роботом - это не расхождение, точнее остаётся оценка
-AUTOMATIC_KINDS = {"автомат", "вариатор", "робот"}
-
-
-def _same_spec(field, text_value, estimate_value):
-    """Значение из текста лота не противоречит оценке (тогда оставляем оценку)."""
-    if estimate_value in (None, ""):
-        return False
-    if field == "power":
-        return abs(int(text_value) - int(estimate_value)) <= 3
-    if field == "displacement":
-        return round(int(text_value) / 100) == round(int(estimate_value) / 100)
-    if field == "transmission" and text_value == "автомат":
-        return estimate_value in AUTOMATIC_KINDS
-    return text_value == estimate_value
 
 
 def _prepare(lot, models_index=None):
@@ -619,16 +604,14 @@ def _prepare(lot, models_index=None):
     # с меткой; права требования/доли в ленту не попадают вовсе
     lot["kind"] = lot.get("lot_kind") or lot_metrics.LOT_CAR
     # Характеристики из текста лота: «2.0 л, 150 л.с., АКПП», выписка из ПТС (lot_metrics.specs_from_text,
-    # 20.10.2026) - заполняют пустые поля, а при расхождении с рыночной оценкой верна карточка лота
-    # (решение владельца 21.10.2026: оценка угадывает модификацию, организатор пишет по документам).
+    # 20.10.2026) - только пустые поля: при расхождении верна рыночная оценка (решение владельца, 11.11.2026;
+    # с 21.10 было наоборот, и ошибка разбора текста перебивала верную оценку: «2 894 куб. см» Porsche
+    # Cayenne 7215610 читалось как 0,9 л вместо 2,9). Коробку оценка выигрывала и раньше: её нет в ПТС,
+    # организатор пишет по памяти (Explorer 2013 «КПП механическая»).
     if lot["kind"] == lot_metrics.LOT_CAR:
         found = lot_metrics.specs_from_text(f"{lot.get('title') or ''} {lot.get('description') or ''}")
         for k, v in found.items():
-            # коробки в ПТС нет, её организатор пишет по памяти (Explorer 2013 «КПП механическая» - их
-            # выпускали только с автоматом): при расхождении коробка - по оценке (владелец, 21.10.2026)
-            if k == "transmission" and lot.get(k):
-                continue
-            if v is not None and not _same_spec(k, v, lot.get(k)):
+            if v is not None and lot.get(k) in (None, ""):
                 lot[k] = v
         # Чего нет ни в оценке, ни в тексте лота, - из отчёта по VIN (autoteka.py, 08.11.2026): у него приоритет
         # ниже всех, только пустые поля. Цвет и поколение - только оттуда.
