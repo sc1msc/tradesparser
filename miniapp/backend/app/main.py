@@ -38,6 +38,8 @@ API мини-аппа honestlot (FastAPI) + раздача статики фро
                                    (etp_collect.py) - ПК дописывает новые в лист lots
   GET    /api/cars, POST /api/cars - (ключ импорта) справочник по VIN (cars.py) - ПК читает и пишет его
                                    вместо листа vin_cache
+  GET    /api/work/estimates, POST /api/work/estimates - (ключ импорта) задания на рыночную оценку по ленте
+                                   сервера и результаты оценки с ПК (estimate_work.py, config.AUTORU_TASKS_FROM_SERVER)
   POST   /api/tronk/{mileage|dtp} - (ключ импорта) платные запросы TRONK сервером по VIN с ПК (tronk.py,
                                    config.TRONK_ON_SERVER; выключено без HONESTLOT_TRONK=1)
   GET    /api/tronk/spend, POST /api/tronk/spend - (ключ импорта) траты TRONK: серверные строки - в журнал
@@ -85,7 +87,8 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import (agg_collect, auth, autoteka, backup, billing, cars, db, docphotos, etp_collect, feed_shadow, imgproxy, lots,
+from . import (agg_collect, auth, autoteka, backup, billing, cars, db, docphotos, estimate_work, etp_collect, feed_shadow,
+               imgproxy, lots,
                notify, org_requests, sales, searches, site, source_lots, stats, status_refresh, tronk, watchdog)
 
 FRONTEND_DIR = os.environ.get("HONESTLOT_FRONTEND_DIR") or os.path.join(
@@ -366,6 +369,26 @@ def api_cars_upsert(payload: CarsPayload, x_import_token: str = Header(default="
         raise HTTPException(status_code=413, detail=f"не больше {cars.MAX_BATCH} VIN за запрос")
     added, changed, skipped = cars.upsert(payload.cars, _now_iso())
     return {"added": added, "changed": changed, "skipped": skipped}
+
+
+@app.get("/api/work/estimates")
+def api_work_estimates(x_import_token: str = Header(default="")):
+    """Задания на рыночную оценку по ленте сервера (estimate_work.py) - ПК берёт их в шаге оценки."""
+    _check_import_token(x_import_token)
+    return {"tasks": estimate_work.tasks(), "at": _now_iso()}
+
+
+class EstimateResults(BaseModel):
+    results: list[dict]
+
+
+@app.post("/api/work/estimates")
+def api_work_estimates_save(payload: EstimateResults, x_import_token: str = Header(default="")):
+    """Результаты оценки с ПК: VIN - в справочник cars, госномер - в plate_estimates."""
+    _check_import_token(x_import_token)
+    if len(payload.results) > estimate_work.MAX_RESULTS:
+        raise HTTPException(status_code=413, detail=f"не больше {estimate_work.MAX_RESULTS} оценок за запрос")
+    return estimate_work.save_results(payload.results, _now_iso())
 
 
 class TronkPayload(BaseModel):

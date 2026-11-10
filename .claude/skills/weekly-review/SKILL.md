@@ -83,7 +83,7 @@ disable-model-invocation: true
 | Запуск пайплайна и тревоги | `run_pipeline.py`, `automation.py`, `run_pipeline_auto.bat`, `config.py` |
 | Дайджест в канал | `send_digest.py`, `telegraph_publish.py`, `selections.py` |
 | Выгрузка в мини-апп и проверка фото | `export_to_miniapp.py`, `check_damage_photos.py`, `check_completeness.py`, `fill_dtp.py`, `tronk_dtp.py` |
-| Переезд сбора в базу сервера | `collect_rules.py`, `feed_build.py`, `title_parse.py`, `source_sync.py`, `tronk_remote.py`, `miniapp/backend/app/agg_collect.py`, `source_lots.py`, `cars.py`, `tronk.py`, `feed_shadow.py` |
+| Переезд сбора в базу сервера | `collect_rules.py`, `feed_build.py`, `title_parse.py`, `source_sync.py`, `tronk_remote.py`, `estimate_tasks.py`, `miniapp/backend/app/agg_collect.py`, `source_lots.py`, `cars.py`, `tronk.py`, `feed_shadow.py`, `estimate_work.py`, `plate_estimates.py` |
 | Сервер: вход, база, копии | `miniapp/backend/app/auth.py`, `main.py`, `db.py`, `backup.py`, `watchdog.py`, `stats.py` |
 | Сервер: лоты и избранное | `miniapp/backend/app/lots.py`, `miniapp/backend/app/catalog.py` |
 | Сервер: сохранённые поиски и уведомления | `miniapp/backend/app/searches.py`, `miniapp/backend/app/notify.py` |

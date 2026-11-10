@@ -21,15 +21,16 @@ r"""
                  лот занесён (ПК пересчитывает на день запроса - разница в пределах MILEAGE_TOLERANCE_KM);
                  нет и его - пробег по году выпуска, если он записан в справочнике вместе с оценкой. VIN
                  сервер берёт и из текста лота (ПК отчёт по такому лоту не спрашивает, хотя он уже куплен);
-  оценка       - справочник cars по VIN, пока она годится (feed_build.autoru_valid);
+  оценка       - справочник cars по VIN, пока она годится (feed_build.autoru_valid); у лота без VIN - оценка
+                 по госномеру (plate_estimates.py, с шага 4);
   ДТП          - справочник cars (feed_build.dtp_payload внутри build_lot);
   подробности  - source_lots.details; лоту с площадки без фото - фото того же лота у агрегатора
                  (source_lots.borrowed_photos);
   вердикт проверки фото - из таблицы lots (его присылает ПК: check_damage_photos.py остаётся на ПК).
 
-Чего у сервера пока нет (отчёт считает это отдельно, шаг 4): оценки лотов без VIN - ПК оценивает их по
-госномеру и хранит оценку только в листе среза; на сервер она попадёт, когда ПК начнёт отдавать оценки
-через задания (GET/POST /api/work/estimates).
+Оценки лотов без VIN (по госномеру) до шага 4 были только в листе среза ПК; теперь ПК отдаёт их серверу
+(estimate_work.py, GET/POST /api/work/estimates). Пока у сервера оценки по госномеру нет, отчёт считает
+такой лот отдельно (no_vin_estimate), а не расхождением.
 
 Сверка (compare). Лента ПК - лоты таблицы lots с in_source = 1, как их прислала выгрузка. Лот ПК и лот
 сервера - один и тот же, если совпал номер или это одни торги под разными номерами (ПК взял лот с
@@ -57,7 +58,7 @@ import collect_rules
 import etp_status
 import feed_build
 
-from . import cars, db, source_lots
+from . import cars, db, plate_estimates, source_lots
 
 MSK = collect_rules.MSK
 HISTORY_DAYS = 30
@@ -164,10 +165,11 @@ def current_records(source=None, rows=None):
     return out
 
 
-def _car_fields(row, car, first_seen, now):
+def _car_fields(row, car, first_seen, now, plate_rec=None):
     """Данные машины из справочника cars в строку среза: пробег из отчёта и оценка с характеристиками и
     пробегом по году (estimated_mileage) - как пишут в лист шаги 2 и 5 на ПК. Пробег по году сервер сам не
-    считает: на ПК он появляется только вместе с оценкой, у лота без VIN и госномера его нет."""
+    считает: на ПК он появляется только вместе с оценкой, у лота без VIN и госномера его нет. plate_rec -
+    оценка по госномеру (лот без VIN, plate_estimates.py)."""
     car = car or {}
     if not str(row.get("mileage_km") or "").strip() and not str(row.get("mileage_probeg_status") or "").strip():
         status = str(car.get("mileage_probeg_status") or "").strip()
@@ -176,20 +178,23 @@ def _car_fields(row, car, first_seen, now):
             row["mileage_probeg_date"] = car.get("mileage_probeg_date") or ""
             on_date = (collect_rules._naive_dt(first_seen) or now).date()
             row["mileage_km"] = feed_build.report_mileage(car, on_date) or ""
-    if feed_build.autoru_valid(car, now):
-        row.update({k: v for k, v in car.items() if k.startswith("autoru_") or k == "estimated_mileage"})
+    for rec in (car, plate_rec):
+        if feed_build.autoru_valid(rec, now):
+            row.update({k: v for k, v in rec.items() if k.startswith("autoru_") or k == "estimated_mileage"})
+            break
 
 
-def build(now=None):
-    """Лента из базы. -> {"lots": {lot_id: лот для мини-аппа}, "skipped": {lot_id: (причина, пояснение)},
-    "dups": {номер повтора: номер основного листинга}}."""
+def feed_slice(now=None):
+    """Срез ленты сервера - строки до сборки лотов для мини-аппа (их же берёт estimate_work.tasks). ->
+    {"entries": [(lot_id, строка среза с данными машины, подробности, строка таблицы lots или None)],
+    "skipped": {lot_id: (причина, пояснение)}, "dups": {номер повтора: номер основного листинга},
+    "rows": все строки source_lots, "cars": справочник cars, "plates": оценки по госномеру}."""
     now = now or now_naive()
     rows = source_lots.all_rows()
-    borrowed = source_lots.borrowed_photos(rows)
     feed_rows = _feed_rows()
     all_cars = cars.all_cars()
-    dtp = {vin: rec for vin, rec in all_cars.items() if str(rec.get("dtp_status") or "").strip() == "ok"}
-    lots, skipped, dups = {}, {}, {}
+    plates = plate_estimates.all_plates()
+    entries, skipped, dups = [], {}, {}
     for r in rows:
         lot_id = r["lot_id"]
         if r["dup_of"]:
@@ -211,14 +216,27 @@ def build(now=None):
         row["lot_id"] = lot_id
         row["platform"], row["etp_url"] = data.get("platform"), data.get("etp_url")
         vin = str(row.get("vin") or "").strip().upper()
-        _car_fields(row, all_cars.get(vin), r["first_seen_at"], now)
+        key = feed_build.estimate_key(row)
+        _car_fields(row, all_cars.get(vin), r["first_seen_at"], now, plates.get(key) if key != vin else None)
+        entries.append((lot_id, row, details, live))
+    return {"entries": entries, "skipped": skipped, "dups": dups, "rows": rows, "cars": all_cars, "plates": plates}
+
+
+def build(now=None):
+    """Лента из базы. -> {"lots": {lot_id: лот для мини-аппа}, "skipped": {lot_id: (причина, пояснение)},
+    "dups": {номер повтора: номер основного листинга}}."""
+    sl = feed_slice(now)
+    borrowed = source_lots.borrowed_photos(sl["rows"])
+    dtp = {vin: rec for vin, rec in sl["cars"].items() if str(rec.get("dtp_status") or "").strip() == "ok"}
+    lots = {}
+    for lot_id, row, details, live in sl["entries"]:
         if lot_id in borrowed:
             details = {**(details or {}), "photos": borrowed[lot_id][1], "photos_from": "aggregator"}
         damage = None
         if live is not None and live["photo_verdict"]:
             damage = {"verdict": live["photo_verdict"], "signs": json.loads(live["photo_signs"] or "[]")}
         lots[lot_id] = feed_build.build_lot(row, details, damage, dtp)
-    return {"lots": lots, "skipped": skipped, "dups": dups}
+    return {"lots": lots, "skipped": sl["skipped"], "dups": sl["dups"]}
 
 
 def pc_feed():

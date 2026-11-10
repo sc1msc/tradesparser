@@ -138,6 +138,17 @@ def autoru_valid(rec, now, ttl_days=AUTORU_ESTIMATE_TTL_DAYS, unknown_ttl_days=A
     return checked is not None and now - checked <= datetime.timedelta(days=ttl_days)
 
 
+def estimate_key(row):
+    """По чему оценивать машину лота (строка среза или листа, имена колонок): VIN (17 знаков, заглавными), без
+    него - госномер из колонки plate, иначе из названия (lot_metrics.find_plate: кириллицей, без пробелов),
+    или None. Тот же выбор, что у шага оценки на ПК (evaluate_autoru_browser._lot_plate): форма оценки
+    принимает и VIN, и госномер."""
+    vin = _text(row.get("vin")).strip().upper()
+    if len(vin) == 17:
+        return vin
+    return lot_metrics.find_plate(_text(row.get("plate"))) or lot_metrics.find_plate(_text(row.get("title")))
+
+
 def report_mileage(rec, on_date):
     """Строка справочника по VIN -> показание пробега из отчёта, пересчитанное на дату on_date
     (+ANNUAL_MILEAGE_KM в год с даты показания, как fill_missing_mileage.py на ПК), или None: пробег не

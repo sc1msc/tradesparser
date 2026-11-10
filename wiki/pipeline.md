@@ -124,6 +124,10 @@ python run_pipeline.py --test-notify  # проверить, что уведом�
 - Playwright, Chromium в **видимом окне** (`headless=False`, так меньше капчи).
 - Кандидаты: лоты среза, у которых `autoru_status` не `ok` (с ценой), не `ambiguous`, не
   `no_price`; есть VIN (или госномер); не мультилот. Лимит — 300 за прогон.
+- С `AUTORU_TASKS_FROM_SERVER` (шаг 4 переезда, с 10.11.2026; по умолчанию выключено) что оценивать, решает
+  сервер по своей ленте (`GET /api/work/estimates`, `estimate_tasks.py`), а кандидаты листа только дополняют
+  задания до шага 5б. Одна машина — одна оценка на все её строки листа; оценки по госномеру уходят на сервер.
+  Подробно — miniapp-internals, «Задания на рыночную оценку».
 - Форма [auto.ru/evaluation/cars](https://auto.ru/evaluation/cars/): VIN или госномер, пробег,
   город «Москва». Ответ перехватывается из запроса `getStatsPredictByCarIdentifier`.
 - Пробег: `mileage_km`, иначе по году (`estimated_mileage`). Нет ни пробега, ни года — сначала

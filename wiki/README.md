@@ -116,6 +116,7 @@ HonestLot Pro; до 30.11.2026 Pro бесплатно для всех, новы�
 | шаги `run_pipeline.py`, `config.py` | pipeline, config, runbook |
 | `fill_dtp.py`, `tronk_dtp.py` (ДТП по VIN) | pipeline, data-sources, miniapp-guide, faq, costs |
 | `feed_build.py`, `miniapp/backend/app/feed_shadow.py` (лента из базы сервера в тени, сверка с лентой ПК) | miniapp-internals, architecture, config, pipeline |
+| `estimate_tasks.py`, `miniapp/backend/app/estimate_work.py`, `plate_estimates.py` (задания на рыночную оценку с сервера, оценки по госномеру) | miniapp-internals, pipeline, config |
 | `tronk_remote.py`, `miniapp/backend/app/tronk.py` (TRONK на сервере) | pipeline, miniapp-internals, config, runbook, costs |
 | `miniapp/backend/app/autoteka.py` (характеристики и фото по VIN с открытой страницы Автотеки) | data-sources, miniapp-internals, miniapp-guide, faq, runbook, config, architecture |
 | новые `automation.alert(...)` | runbook |
