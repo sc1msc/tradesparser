@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 r"""
 Запрос организатору торгов одной кнопкой (решения владельца 03-05.11.2026, TODO.md «Запрос организатору торгов
-одной кнопкой»). Pro-пользователь на экране лота отмечает вопросы (где стоит машина и как её осмотреть, ключи и
-ПТС, фото, на ходу ли) - сервер пишет организатору письмо от «Алины из HonestLot», ловит ответ и показывает его на
-экране лота целиком (суть - телефон человека, который показывает машину), тем, кто ждёт, - сообщение в бот.
+одной кнопкой»). Pro-пользователь на экране лота нажимает одну кнопку - сервер пишет организатору типовое письмо
+(когда и где осмотреть машину, ключи и ПТС, техническое состояние; текст - владелец 12.11.2026), ловит ответ и
+показывает его на экране лота целиком (суть - телефон человека, который показывает машину), тем, кто ждёт, -
+сообщение в бот (текст ответа - только тем, у кого Pro).
 
 КАК.
   - Один запрос на лот: второй нажавший не шлёт письмо, а встаёт в ожидающие (org_request_waiters) - ответ
@@ -54,14 +55,18 @@ from email.utils import formataddr, make_msgid, parseaddr
 
 from . import billing, db, docphotos, lots, mailer, notify, telegram, watchdog
 
-QUESTIONS = {  # ключ: (подпись на экране, строка письма)
-    "place": ("Где стоит машина и как её осмотреть", "Где сейчас стоит машина и как договориться об осмотре — кому звонить?"),
-    "docs": ("Ключи и ПТС на месте?", "Ключи и ПТС на месте?"),
-    "photos": ("Пришлите фото машины", "Если есть фото машины — пришлёте?"),
-    "running": ("На ходу ли машина", "Машина на ходу?"),
+QUESTIONS = {  # ключ: (подпись на экране, строка письма); вопросы письма - владелец 12.11.2026
+    "place": ("Когда и где можно осмотреть машину", "Когда и где можно осмотреть машину?"),
+    "docs": ("Есть ли ключи и ПТС", "Есть ли ключи, ПТС?"),
+    "running": ("Что известно о техническом состоянии",
+                "Что известно по техническому состоянию — на ходу, заводится, требует серьёзного ремонта?"),
 }
+# До 12.11.2026 был и вопрос «photos» (пришлите фото): в запросах базы он остался, в письмо не идёт (letter_text)
 # Типовой запрос - всё сразу, без галочек (владелец 06.11.2026: «достаточно отправлять типовой запрос»)
-DEFAULT_QUESTIONS = ("place", "docs", "photos", "running")
+DEFAULT_QUESTIONS = ("place", "docs", "running")
+# Что спросим - одной фразой на экране лота (подписи вопросов списком читались криво: «Спросим: … пришлите фото»)
+ASK_SUMMARY = ("Спросим организатора, когда и где можно осмотреть машину, есть ли ключи и ПТС и что известно "
+               "о техническом состоянии.")
 REPEAT_DAYS = 14
 ANSWER_FRESH_DAYS = 30  # ответ старше - «мог устареть», можно спросить заново (владелец 06.11.2026)
 MAX_LETTERS_PER_ADDRESS_DAY = 3
@@ -72,7 +77,7 @@ REMIND_WORKDAYS = 3
 SEND_FROM_HOUR, SEND_TO_HOUR = 9, 18
 PASS_MINUTES = 10
 MAX_ANSWER_PHOTOS = 20
-SIGNATURE = "Алина\nHonestLot"
+SIGNATURE = "Заранее спасибо,\nКоманда HonestLot"  # владелец 12.11.2026
 FROM_NAME = "Алина из HonestLot"
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 
@@ -208,11 +213,12 @@ _LEGAL = re.compile(r"\b(ООО|АО|ПАО|ЗАО|ОАО|ИП|ФГУП|МУП|�
 
 
 def greeting(name):
-    """«Добрый день, Любовь Андреевна!» из «Артемьева Любовь Андреевна»; компания или непонятное - «Добрый день!»."""
+    """«Здравствуйте, Любовь Андреевна!» из «Артемьева Любовь Андреевна»; компания или непонятное - «Здравствуйте!».
+    Не «Добрый день» (владелец 12.11.2026): когда организатор прочтёт письмо, неизвестно."""
     words = re.findall(r"[А-ЯЁ][а-яё-]+", str(name or ""))
     if _LEGAL.search(str(name or "")) or len(words) != 3:
-        return "Добрый день!"
-    return f"Добрый день, {words[1]} {words[2]}!"
+        return "Здравствуйте!"
+    return f"Здравствуйте, {words[1]} {words[2]}!"
 
 
 # Полные формы - в краткие (ООО "БНАЛ"), регистр любой: в лотах бывает и «ОБЩЕСТВО С ОГРАНИЧЕННОЙ ОТВЕТСТВЕННОСТЬЮ»
@@ -293,31 +299,33 @@ def _lot_lines(lot, info):
 
 
 def letter_text(name, items):
-    """items: [(lot, info, question_keys)] -> (тема, текст). Один лот - вопросы списком; несколько - по лоту."""
+    """items: [(lot, info, question_keys)] -> (тема, текст). Один лот - вопросы списком; несколько - по лоту.
+    Текст - владелец 12.11.2026: «Здравствуйте», три вопроса, подпись «Команда HonestLot», без «можно ответить
+    прямо на это письмо»; первая строка - кто и зачем пишет: по просьбе покупателя, который рассматривает
+    участие в торгах (так организатор видит живого участника торгов, а не рассылку)."""
     subject = letter_subject(items)
-    lines = [greeting(name), "",
-             "Меня зовут Алина, я из HonestLot — помогаем людям покупать машины с торгов по банкротству."]
+    lines = [greeting(name), ""]
     if len(items) == 1:
         lot, info, keys = items[0]
-        lines += ["Покупатель присматривается к лоту:", ""] + _lot_lines(lot, info) + ["", "Подскажите, пожалуйста:"]
-        lines += [f"{i}. {QUESTIONS[k][1]}" for i, k in enumerate(keys, 1)]
-        lines += ["", "Можно ответить прямо на это письмо, хватит пары строк."]
+        lines += ["Пишем по просьбе покупателя, который рассматривает участие в торгах по лоту:", ""]
+        lines += _lot_lines(lot, info) + ["", "Подскажите, пожалуйста:"]
+        lines += [f"{i}. {QUESTIONS[k][1]}" for i, k in enumerate([k for k in keys if k in QUESTIONS], 1)]
     else:
-        lines += ["Покупатели присматриваются к нескольким вашим лотам. Подскажите, пожалуйста, по каждому:"]
+        lines += ["Пишем по просьбе покупателей, которые рассматривают участие в торгах по нескольким вашим лотам. "
+                  "Подскажите, пожалуйста, по каждому:"]
         for n, (lot, info, keys) in enumerate(items, 1):
             lines += ["", f"{n}) " + _lot_lines(lot, info)[0]] + _lot_lines(lot, info)[1:]
-            lines += [f"   — {QUESTIONS[k][1]}" for k in keys]
-        lines += ["", "Можно ответить прямо на это письмо, коротко по каждому."]
-    lines += ["", "Спасибо!", SIGNATURE]
+            lines += [f"   — {QUESTIONS[k][1]}" for k in keys if k in QUESTIONS]
+    lines += ["", SIGNATURE]
     return subject, "\n".join(lines) + "\n"
 
 
 def reminder_text(name, items):
     lot, info, _ = items[0]
     what = car_line(lot, info) + (f" и ещё {len(items) - 1}" if len(items) > 1 else "")
-    hello = greeting(name).replace("Добрый день, ", "").rstrip("!")
-    head = f"{hello}, напомню" if hello != "Добрый день" else "Добрый день! Напомню"
-    return f"{head} про {what} — подскажете, где можно посмотреть машину и кому звонить?\n\nСпасибо!\n{SIGNATURE}\n"
+    hello = greeting(name).replace("Здравствуйте, ", "").rstrip("!")
+    head = f"{hello}, напомним" if hello != "Здравствуйте" else "Здравствуйте! Напомним"
+    return f"{head} про {what} — подскажете, когда и где можно осмотреть машину?\n\n{SIGNATURE}\n"
 
 
 def _sender():
@@ -410,8 +418,10 @@ def state_for(telegram_id, lot_id, now=None):
     now = now or _now()
     row = _latest(lot_id)
     pro = can_ask(telegram_id)
-    out = {"questions": [QUESTIONS[k][0] for k in DEFAULT_QUESTIONS], "can_ask": contact(lot_id) is not None,
-           "state": "none", "pro": pro}
+    # bot - дойдёт ли сообщение в бот (бот может писать и уведомления не выключены): иначе экран не обещает «пришлём
+    # ответ в бот», а мини-апп просит разрешение писать (12.11.2026)
+    out = {"questions": [QUESTIONS[k][0] for k in DEFAULT_QUESTIONS], "summary": ASK_SUMMARY,
+           "can_ask": contact(lot_id) is not None, "state": "none", "pro": pro, "bot": notify.settings(telegram_id)["tg"]}
     pub = _published(lot_id)
     if pub is not None:
         answered = _dt(pub["answered_at"])
@@ -685,7 +695,10 @@ def publish(request_id, now=None, send=None):
         if not notify.settings(tid)["tg"]:
             continue
         name = car_line(lot, {}) if lot else "лоту"
-        text = f"Организатор ответил по {name}:\n\n«{clean_answer(r['answer_text'])[:300]}»"
+        if can_ask(tid):
+            text = f"Организатор ответил по {name}:\n\n«{clean_answer(r['answer_text'])[:300]}»"
+        else:  # Pro кончился, пока ждал: текст ответа (телефон) - только с Pro, как на экране лота (12.11.2026)
+            text = f"Организатор ответил по {name}. Ответ — на экране лота, в подписке Pro."
         try:
             (send or notify._send_tg)(tid, text, "Открыть лот", notify.app_link(lot=r["lot_id"]))
         except telegram.TelegramError as e:

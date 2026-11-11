@@ -1381,7 +1381,15 @@ function askBlock(lot) {
       const st = await api(`/lots/${encodeURIComponent(lot.id)}/ask`, { method: "POST", body: JSON.stringify({}) });
       hapticNotify("success");
       render(st);
-      toast("Лот в избранном — пришлём ответ в бот");
+      // «пришлём в бот» - только если сообщение дойдёт; иначе просим разрешение писать (12.11.2026). Уведомления,
+      // выключенные переключателем, не включаем: такому человеку ответ - только на экране лота
+      let bot = !!st.bot;
+      if (!bot && IN_TG && !canWrite() && tgv("6.9")) {
+        bot = (await askWriteAccess("Ответ организатора",
+          "Разрешите боту HonestLot писать вам — пришлём ответ организатора, как только он придёт.")) === "ok";
+        if (bot) try { await setNotify({ tg: true }); render({ ...st, bot: true }); } catch { /* ответ всё равно будет на экране */ }
+      }
+      toast(bot ? "Лот в избранном — пришлём ответ в бот" : "Лот в избранном — ответ появится здесь");
     } catch (e) {
       if (e.status === 402) return showPaywall("ask");
       toast(e.detail || "Не получилось отправить, попробуйте ещё раз");
@@ -1410,9 +1418,9 @@ function askBlock(lot) {
     const old = ans ? answerBlock(ans) : [];  // старый ответ (больше 30 дней) - показываем, но можно спросить заново
     if (st.state === "waiting") {
       fill(title(),
-        h("div", {}, st.sent ? `Написали организатору ${dShort(st.asked_at)}. Обычно отвечают за 1–3 дня` : sendWhen(st.send_at)),
+        h("div", {}, st.sent ? `Написали организатору ${dShort(st.asked_at)}, ждём ответа` : sendWhen(st.send_at)),
         st.waiting > 1 ? h("div", { class: "sub" }, `Ответа ждут ${st.waiting} чел.`) : null,
-        st.i_wait ? h("div", { class: "sub" }, "Пришлём ответ в бот, лот — в избранном")
+        st.i_wait ? h("div", { class: "sub" }, st.bot ? "Пришлём ответ в бот, лот — в избранном" : "Ответ появится здесь, лот — в избранном")
           : h("button", { class: "btn ghost", onclick: send }, st.pro === false ? "Ответ — с Pro" : "Сообщить, когда ответят"),
         ...old);
       return;
@@ -1422,9 +1430,10 @@ function askBlock(lot) {
       return;
     }
     fill(title(), ...old,
-      h("div", { class: "sub" }, `Спросим: ${st.questions.map((q) => q[0].toLowerCase() + q.slice(1).replace(/\?$/, "")).join("; ")}.`),
+      h("div", { class: "sub" }, st.summary || `Спросим: ${st.questions.map((q) => q[0].toLowerCase() + q.slice(1).replace(/\?$/, "")).join("; ")}.`),
       h("button", { class: "btn", onclick: send }, ans ? "Спросить заново" : "Спросить организатора"),
-      h("div", { class: "sub" }, "Напишем организатору от HonestLot. Ответ появится здесь, пришлём уведомление в бот"));
+      h("div", { class: "sub" }, st.bot ? "Напишем организатору от HonestLot. Ответ появится здесь, пришлём уведомление в бот"
+        : "Напишем организатору от HonestLot. Ответ появится здесь"));
   };
   render(a);
   return box;
@@ -1876,7 +1885,7 @@ const PAYWALL = {
   favs: ["Избранное — в подписке Pro", "Сохраняйте лоты и следите за итогами торгов и перевыставлением машин."],
   searches: ["Сохранённые поиски — в подписке Pro", "Сохраните поиск — и бот напишет, как только появится подходящая машина."],
   dtp: ["История ДТП — в подписке Pro", "Даты, места и схемы повреждений из ДТП машины — чтобы понимать, куда был удар."],
-  ask: ["Ответы организаторов — в подписке Pro", "Спросим у организатора, где стоит машина, кому звонить для осмотра, есть ли ключи и ПТС, — ответ с телефоном придёт сюда и в бот."],
+  ask: ["Ответы организаторов — в подписке Pro", "Спросим у организатора, когда и где можно осмотреть машину, есть ли ключи и ПТС и что известно о техническом состоянии, — ответ с телефоном придёт сюда и в бот."],
 };
 function showPaywall(kind) {
   haptic();
