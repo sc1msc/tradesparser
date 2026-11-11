@@ -1374,7 +1374,7 @@ function askBlock(lot) {
   if (!a || (a.state === "none" && !a.can_ask && !a.answer)) return null;  // функция выключена или нет почты организатора
   const box = h("div", { class: "block ask" });
   const fill = (...items) => box.replaceChildren(...items.filter(Boolean));  // replaceChildren пишет null текстом
-  const title = () => h("h3", {}, "Осмотр и вопросы организатору");
+  const title = () => h("h3", {}, "Осмотр и вопросы организатору торгов");  // тексты блока - владелец 12.11.2026
   const send = async () => {
     if (locked("ask")) return;
     try {
@@ -1431,9 +1431,9 @@ function askBlock(lot) {
     }
     fill(title(), ...old,
       h("div", { class: "sub" }, st.summary || `Спросим: ${st.questions.map((q) => q[0].toLowerCase() + q.slice(1).replace(/\?$/, "")).join("; ")}.`),
-      h("button", { class: "btn", onclick: send }, ans ? "Спросить заново" : "Спросить организатора"),
-      h("div", { class: "sub" }, st.bot ? "Напишем организатору от HonestLot. Ответ появится здесь, пришлём уведомление в бот"
-        : "Напишем организатору от HonestLot. Ответ появится здесь"));
+      h("button", { class: "btn", onclick: send }, ans ? "Отправить запрос заново" : "Отправить запрос организатору"),
+      h("div", { class: "sub" }, st.bot ? "Напишем от HonestLot. Ответ появится здесь, пришлём уведомление в бот"
+        : "Напишем от HonestLot. Ответ появится здесь"));
   };
   render(a);
   return box;
