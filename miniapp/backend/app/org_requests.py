@@ -16,7 +16,7 @@ r"""
     одним письмом (до MAX_LOTS_PER_LETTER). Простой текст, без HTML, картинок и пикселей; одна ссылка - на лот на
     площадке, чтобы организатор его узнал. Ссылки «не присылать запросы» нет (владелец: отвечать по осмотру -
     обязанность организатора, п. 9 ст. 110 закона о банкротстве; в письме об этом не пишем). Нет ответа
-    REMIND_WORKDAYS рабочих дня - одно короткое напоминание в той же переписке.
+    REMIND_WORKDAYS рабочих дня - одно короткое напоминание в той же переписке (выключено с 12.11.2026, REMINDERS).
   - Ответ: ящик alina@honestlot.ru на почте домена (SpaceWeb, как info@), читается по IMAP (imap_pass) раз в
     PASS_MINUTES. Ответ находится по заголовкам переписки (In-Reply-To / References - их ставит кнопка «Ответить»
     любой почты), иначе - по отправителю (тот, кому писали) и теме письма. Плюс-адрес alina+<код>@ в Reply-To -
@@ -74,6 +74,9 @@ MAX_LOTS_PER_LETTER = 5
 MAX_REQUESTS_PER_USER_DAY = 5
 MIN_HOURS_TO_DEADLINE = 24
 REMIND_WORKDAYS = 3
+# Напоминания организатору (владелец 12.11.2026: «пока отключим»). Включат - напомнят и по уже отправленным
+# запросам без ответа, если торги ещё идут.
+REMINDERS = False
 SEND_FROM_HOUR, SEND_TO_HOUR = 9, 18
 PASS_MINUTES = 10
 MAX_ANSWER_PHOTOS = 20
@@ -301,18 +304,15 @@ def _lot_lines(lot, info):
 def letter_text(name, items):
     """items: [(lot, info, question_keys)] -> (тема, текст). Один лот - вопросы списком; несколько - по лоту.
     Текст - владелец 12.11.2026: «Здравствуйте», три вопроса, подпись «Команда HonestLot», без «можно ответить
-    прямо на это письмо»; первая строка - кто и зачем пишет: по просьбе покупателя, который рассматривает
-    участие в торгах (так организатор видит живого участника торгов, а не рассылку)."""
+    прямо на это письмо» и без вступления о том, кто и зачем пишет (проверяем короткий вариант)."""
     subject = letter_subject(items)
     lines = [greeting(name), ""]
     if len(items) == 1:
         lot, info, keys = items[0]
-        lines += ["Пишем по просьбе покупателя, который рассматривает участие в торгах по лоту:", ""]
-        lines += _lot_lines(lot, info) + ["", "Подскажите, пожалуйста:"]
+        lines += ["Подскажите, пожалуйста, по лоту:", ""] + _lot_lines(lot, info) + [""]
         lines += [f"{i}. {QUESTIONS[k][1]}" for i, k in enumerate([k for k in keys if k in QUESTIONS], 1)]
     else:
-        lines += ["Пишем по просьбе покупателей, которые рассматривают участие в торгах по нескольким вашим лотам. "
-                  "Подскажите, пожалуйста, по каждому:"]
+        lines += ["Подскажите, пожалуйста, по вашим лотам:"]
         for n, (lot, info, keys) in enumerate(items, 1):
             lines += ["", f"{n}) " + _lot_lines(lot, info)[0]] + _lot_lines(lot, info)[1:]
             lines += [f"   — {QUESTIONS[k][1]}" for k in keys if k in QUESTIONS]
@@ -552,8 +552,9 @@ def send_pass(now=None, send=mailer.send):
                 c.executemany("UPDATE org_requests SET status = 'sent', letter = ?, sent_at = ? WHERE id = ?",
                               [(token, _iso(now), r["id"]) for r in rows])
         st["letters"] += 1
-    for r in c.execute("SELECT r.*, l.message_id, l.subject FROM org_requests r JOIN org_letters l ON l.token = r.letter "
-                       "WHERE r.status = 'sent' AND r.reminded_at IS NULL").fetchall():
+    due = c.execute("SELECT r.*, l.message_id, l.subject FROM org_requests r JOIN org_letters l ON l.token = r.letter "
+                    "WHERE r.status = 'sent' AND r.reminded_at IS NULL").fetchall() if REMINDERS else []
+    for r in due:
         sent = _dt(r["sent_at"])
         if sent is None or _workdays_between(sent, now) < REMIND_WORKDAYS:
             continue
