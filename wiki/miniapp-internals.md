@@ -343,7 +343,9 @@ docker compose exec api python -m app.broadcast stats broadcasts/2026-10-29-roll
   `HONESTLOT_ORG_TEST_TO` (тестовый режим: все письма — на этот адрес, ровно как у организатора, в любое время;
   адрес организатора — в невидимом заголовке `X-HonestLot-Organizer`), `HONESTLOT_ORG_IMAP_HOST/USER/PASSWORD` (ящик ответов), `HONESTLOT_ORG_MODERATE` (`0` — без проверки).
 - Вручную: `docker compose exec api python -m app.org_requests list | send | imap | answer <id> "текст" [фото…] |
-  publish <id>` — `answer` — ответ, пришедший не в ящик (или проверка без ящика).
+  publish <id> | purge <id>… [--yes]` — `answer` — ответ, пришедший не в ящик (или проверка без ящика); `purge` —
+  удалить запросы целиком (с ожидающими и записями писем; без `--yes` только показывает): так перед боевым режимом
+  убираются тестовые запросы и ответы, иначе их увидели бы пользователи.
 
 ## Сторож выгрузок (`watchdog.py`)
 

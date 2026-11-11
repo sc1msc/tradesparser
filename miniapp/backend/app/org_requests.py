@@ -38,6 +38,7 @@ r"""
   HONESTLOT_ORG_PLUS       1 - Reply-To с кодом письма (alina+<код>@), если почта домена принимает плюс-адреса
   HONESTLOT_ORG_MODERATE   0 - публиковать ответы без проверки
 Вручную (на сервере): python -m app.org_requests list | send | imap | answer <id> <текст> [фото...] | publish <id>
+                      | purge <id> [<id>...] [--yes]  - удалить запросы (тестовые) с ожидающими и письмами
 """
 import datetime
 import email
@@ -679,6 +680,28 @@ def check_sig(request_id, sig):
     return bool(sig) and secrets.compare_digest(sig, notify._sign("org", request_id))
 
 
+def purge(request_ids):
+    """Удалить запросы целиком: сами запросы, кто ждёт ответа, записи писем (письмо на несколько запросов - если все
+    они удаляются). Для тестовых запросов перед боевым режимом (12.11.2026): опубликованный тестовый ответ иначе
+    видели бы пользователи на экране лота, а запрос без ответа 14 дней не давал бы спросить по лоту по-настоящему.
+    Фото ответов остаются в docphotos (на них больше ничто не ссылается). -> {"requests", "waiters", "letters"}."""
+    ids = {int(i) for i in request_ids}
+    out = {"requests": 0, "waiters": 0, "letters": 0}
+    if not ids:
+        return out
+    marks = ",".join("?" for _ in ids)
+    with db._lock:
+        c = conn()
+        with c:
+            letters = [r["token"] for r in c.execute("SELECT token, request_ids FROM org_letters")
+                       if set(json.loads(r["request_ids"] or "[]")) <= ids and json.loads(r["request_ids"] or "[]")]
+            out["waiters"] = c.execute(f"DELETE FROM org_request_waiters WHERE request_id IN ({marks})", tuple(ids)).rowcount
+            out["requests"] = c.execute(f"DELETE FROM org_requests WHERE id IN ({marks})", tuple(ids)).rowcount
+            out["letters"] = c.executemany("DELETE FROM org_letters WHERE token = ?", [(t,) for t in letters]).rowcount
+    lots.invalidate()
+    return out
+
+
 def publish(request_id, now=None, send=None):
     """Ответ - на экран лота, ожидающим - сообщение в бот. -> сколько сообщений ушло (None - нет такого ответа)."""
     now = now or _now()
@@ -850,5 +873,11 @@ if __name__ == "__main__":
         print(conn().execute("SELECT status, published_at FROM org_requests WHERE id = ?", (rid,)).fetchone()[:])
     elif cmd == "publish":
         print("сообщений ожидающим:", publish(int(sys.argv[2])))
+    elif cmd == "purge":  # purge <id> [<id>...] [--yes]: без --yes только показывает, что удалится
+        ids = [int(x) for x in sys.argv[2:] if x.isdigit()]
+        for r in conn().execute(f"SELECT id, lot_id, status, created_at, answered_at FROM org_requests WHERE id IN "
+                                f"({','.join('?' for _ in ids) or 'NULL'})", tuple(ids)):
+            print("удалится:", dict(r))
+        print(purge(ids) if "--yes" in sys.argv else "ничего не удалено: добавьте --yes")
     else:
         sys.exit(__doc__)
