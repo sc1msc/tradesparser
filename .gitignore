@@ -39,4 +39,6 @@ snapshots/
 
 # очередь записей справочника по VIN, не ушедших на сервер (vin_cache.py)
 vin_cache_pending.json
+autoru_specs_tried.json
+autoru_specs_tried.json.tmp
 vin_cache_pending.json.tmp

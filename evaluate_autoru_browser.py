@@ -28,7 +28,10 @@ autoru_valuation.parse_specs; пишутся в лист и в vin_cache вме�
     python evaluate_autoru_browser.py --specs [N]
 Лоты со статусом ok/ambiguous без характеристик, одна оценка на VIN (машина на
 нескольких площадках - один запрос), не больше N машин за запуск (по умолчанию
-config.AUTORU_MAX_PER_RUN). Пишутся ТОЛЬКО колонки характеристик - цена и статус
+config.AUTORU_MAX_PER_RUN). Машину, по которой Авто.ру ответил, но характеристик дал не все
+(Ford Transit - только мощность, без модификации и кузова), снова спрашиваем только через
+SPECS_RETRY_DAYS: до 11.11.2026 одни и те же 45 машин переспрашивались каждый прогон впустую.
+Отметки - в SPECS_TRIED_FILE (на ПК, вне git). Пишутся ТОЛЬКО колонки характеристик - цена и статус
 не меняются. Перед заполнением формы скрипт открывает Авто.ру и ждёт Enter:
 кнопку согласия на сайте владелец нажимает сам. Повторный запуск продолжает с
 тех, у кого характеристик ещё нет.
@@ -58,6 +61,8 @@ lot_metrics.MAX_PLAUSIBLE_MILEAGE_KM) - из estimated_mileage,
 "ambiguous", а не "ok".
 """
 import re
+import os
+import json
 import time
 import random
 import datetime
@@ -506,6 +511,32 @@ def _new_context(p):
 
 
 SPECS_MAX_EMPTY_IN_ROW = 8  # столько пустых оценок подряд - Авто.ру перестал отвечать, стоп
+SPECS_RETRY_DAYS = 30       # Авто.ру ответил без части характеристик - снова спросим через столько дней
+SPECS_TRIED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "autoru_specs_tried.json")
+
+
+def _load_specs_tried():
+    """{машина (VIN или госномер): когда дозаполняли} - машины, по которым Авто.ру уже ответил."""
+    try:
+        with open(SPECS_TRIED_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_specs_tried(tried):
+    tmp = SPECS_TRIED_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(tried, f, ensure_ascii=False, indent=0)
+    os.replace(tmp, SPECS_TRIED_FILE)
+
+
+def _recently_tried(tried, key, now):
+    try:
+        at = datetime.datetime.fromisoformat(tried[key])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return now - at < datetime.timedelta(days=SPECS_RETRY_DAYS)
 
 
 def run_specs(limit=None, interactive=True):
@@ -521,6 +552,8 @@ def run_specs(limit=None, interactive=True):
 
     # ключ машины (VIN, без него - госномер) -> строки листа с этой машиной
     groups, order = {}, []
+    tried, now = _load_specs_tried(), datetime.datetime.now()
+    skipped_tried = set()
     for i, row in enumerate(values[1:], start=2):
         row = row + [""] * (len(header) - len(row))
         if row[col["autoru_status"]].strip() not in ("ok", "ambiguous"):
@@ -535,17 +568,34 @@ def run_specs(limit=None, interactive=True):
             key = _lot_plate(row, col)
         if not key:
             continue
+        if _recently_tried(tried, key, now):
+            skipped_tried.add(key)  # Авто.ру уже отвечал по ней без части характеристик
+            continue
         if key not in groups:
             groups[key] = []
             order.append(key)
         groups[key].append((i, row))
     todo = order[:limit]
     print(f"Без характеристик: {sum(len(g) for g in groups.values())} лотов, {len(order)} машин. "
-          f"Сейчас: {len(todo)} машин (лимит {limit}).")
+          f"Сейчас: {len(todo)} машин (лимит {limit}). Дозаполняли меньше {SPECS_RETRY_DAYS} дн. назад - "
+          f"пропущено: {len(skipped_tried)}.")
     if not todo:
         return
 
     cache = vin_cache.VinCache(spreadsheet)
+    done = 0
+    try:
+        done = _fill_specs(todo, groups, col, worksheet, cache, tried, interactive)
+    finally:
+        _save_specs_tried(tried)
+        cache.flush()
+    print(f"\nГотово: характеристики записаны для {done} машин из {len(todo)}. "
+          f"Осталось без характеристик: {len(order) - done} машин.")
+
+
+def _fill_specs(todo, groups, col, worksheet, cache, tried, interactive):
+    """Браузер и форма оценки по машинам без характеристик. -> для скольких машин записаны характеристики.
+    Машина, по которой Авто.ру ответил (есть марка), - в tried: снова её спросят через SPECS_RETRY_DAYS."""
     done = errors_in_row = empty_in_row = 0
     last_error = ""
     with sync_playwright() as p:
@@ -572,6 +622,8 @@ def run_specs(limit=None, interactive=True):
                     break
                 continue
             errors_in_row = 0
+            if result.get("mark"):
+                tried[key] = datetime.datetime.now().isoformat(timespec="seconds")
             specs = {k: v for k, v in _spec_updates(result).items() if v is not None}
             print(f"[{key}] {result.get('mark')} {result.get('model')}: {specs.get('autoru_modification') or specs or 'характеристик нет'}"
                   f"{' (лотов: ' + str(len(rows)) + ')' if len(rows) > 1 else ''}")
@@ -595,9 +647,7 @@ def run_specs(limit=None, interactive=True):
                     break
             time.sleep(config.DELAY_BETWEEN_AUTORU_REQUESTS + random.uniform(0, 2))
         browser.close()
-    cache.flush()
-    print(f"\nГотово: характеристики записаны для {done} машин из {len(todo)}. "
-          f"Осталось без характеристик: {len(order) - done} машин.")
+    return done
 
 
 if __name__ == "__main__":
