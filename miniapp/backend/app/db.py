@@ -137,6 +137,15 @@ CREATE TABLE IF NOT EXISTS etp_lots (
     listed_at        TEXT NOT NULL
 );
 
+-- Лоты площадок, которые давно закончились (etp_collect: прочитаны уже закончившимися или удалены etp_prune).
+-- Список площадки может отдавать и завершённые торги (Lot-online, 12.11.2026) - такой лот не читаем снова.
+CREATE TABLE IF NOT EXISTS etp_gone (
+    listing_key      TEXT PRIMARY KEY,
+    host             TEXT NOT NULL,
+    applications_end TEXT,
+    gone_at          TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS favorites (
     telegram_id INTEGER NOT NULL,
     lot_id      TEXT NOT NULL,
@@ -363,12 +372,29 @@ def etp_rows(since_end=None):
     return out
 
 
-def etp_prune(before_end):
-    """Удаляет лоты, приём заявок по которым кончился раньше before_end: в листе их уже нет."""
+def etp_prune(before_end, now_iso=None):
+    """Удаляет лоты, приём заявок по которым кончился раньше before_end: в листе их уже нет. Их адреса - в
+    etp_gone: если площадка и дальше держит их в списке, сбор не читает их заново (etp_collect.collect)."""
     with _lock:
         c = conn()
         with c:
+            c.execute("INSERT OR IGNORE INTO etp_gone (listing_key, host, applications_end, gone_at) "
+                      "SELECT listing_key, host, applications_end, ? FROM etp_lots WHERE applications_end < ?",
+                      (now_iso or before_end, before_end))
             return c.execute("DELETE FROM etp_lots WHERE applications_end < ?", (before_end,)).rowcount
+
+
+def etp_gone_keys(host):
+    """Адреса давно закончившихся лотов площадки (etp_gone) - их сбор не читает."""
+    return {r[0] for r in conn().execute("SELECT listing_key FROM etp_gone WHERE host = ?", (host,))}
+
+
+def etp_mark_gone(key, host, applications_end, now_iso):
+    with _lock:
+        c = conn()
+        with c:
+            c.execute("INSERT OR IGNORE INTO etp_gone (listing_key, host, applications_end, gone_at) VALUES (?, ?, ?, ?)",
+                      (key, host, applications_end, now_iso))
 
 
 def touch_user(telegram_id, username, first_name, now_iso, start_param=None, ref_code=None):

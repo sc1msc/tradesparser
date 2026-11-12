@@ -16,7 +16,13 @@ RUN_HOURS по Москве проходит по площадкам из etp_lo
   - новый лот, или прочитанный больше REREAD_DAYS дней назад, - читает
     целиком (страница лота и страница торгов) и сохраняет в таблицу etp_lots;
   - остальным отмечает, что лот всё ещё в списке.
-Проход в 06:00 - до прогона на ПК в 07:00: ПК забирает лоты одним запросом
+Закончившиеся торги (12.11.2026: каталог Lot-online стал отдавать и завершённые - ~880 лишних лотов за
+проход, утренний проход шёл 5 часов). Лот, который при чтении оказался закончившимся больше KEEP_DAYS дней
+назад, не сохраняется, а запоминается (таблица etp_gone, туда же - удалённые etp_prune), и следующие проходы
+его не читают. Проход читает страницы лотов не дольше PASS_BUDGET_MINUTES: остальное - в следующий проход
+(утренний должен успеть к прогону ПК). Больше NEW_LOTS_ALERT новых или закончившихся лотов площадки за проход
+или отложенные лоты - сообщение администратору: похоже, фильтр списка площадки перестал работать.
+Проход в 04:00 - до прогона на ПК в 07:00: ПК забирает лоты одним запросом
 (GET /api/etp-lots, main.pull_etp_lots) и дописывает в лист lots то, чего там
 нет (повторы с агрегатором отсекает etp_lots.Dedup). В таблицу пишет только ПК.
 Статус уже выгруженных лотов с площадок проверяет status_refresh.py (страница
@@ -64,6 +70,8 @@ LIST_FAILS_TO_ALERT = 2   # список площадки не прочитал�
 PHOTO_MAX_PER_PASS = 300  # страниц площадок за проход (по PHOTO_DELAY_SECONDS) - около 15 минут
 PHOTO_DELAY_SECONDS = 3.0  # добор фото медленнее остального: 16.10.2026 МЭТС закрыла доступ во время добора
 PHOTO_RECHECK_DAYS = 14   # фото лота перечитываются не чаще (фото у лота почти не меняются)
+PASS_BUDGET_MINUTES = 150  # страницы лотов читаются не дольше: утренний проход (04:00) - до прогона ПК в 07:00
+NEW_LOTS_ALERT = 150      # столько новых или закончившихся лотов площадки за проход - сообщение (сломан фильтр списка)
 
 _lock = threading.Lock()  # проход из потока и вручную не идут одновременно
 
@@ -117,10 +125,11 @@ def _feed_lots_by_key():
     return out
 
 
-def collect(collector, now, get, sleep):
-    """Один проход по площадке -> сводка (dict)."""
+def collect(collector, now, get, sleep, stop_at=None, clock=time.monotonic):
+    """Один проход по площадке -> сводка (dict). stop_at - момент (по clock), после которого страницы лотов
+    не читаются: они - в следующий проход (deferred)."""
     st = {"listed": 0, "new": 0, "reread": 0, "kept": 0, "in_feed": 0, "fail": 0, "bad": 0, "not_car": 0,
-          "error": "", "list_error": ""}
+          "old": 0, "gone": 0, "deferred": 0, "error": "", "list_error": ""}
     try:
         stubs = collector.list_lots(get, sleep=lambda: sleep(DELAY_SECONDS))
     except Exception as e:  # сеть, 4xx/5xx
@@ -129,9 +138,14 @@ def collect(collector, now, get, sleep):
     st["listed"] = len(stubs)
     st["seen"] = getattr(collector, "seen", None)  # Fogsoft: строк выдачи всех регионов (0 машин МСК/МО - не сбой)
     known = db.etp_known(collector.host)
+    gone = db.etp_gone_keys(collector.host)
+    cutoff = (now - datetime.timedelta(days=KEEP_DAYS)).strftime(etp_lots.DATE_FORMAT)
     in_feed = {etp_lots.listing_key(u) for u in db.lot_etp_urls()}
     feed_lots = None
     for stub in stubs:
+        if stub["key"] in gone:
+            st["gone"] += 1  # давно закончился - не читаем (etp_gone)
+            continue
         read_at = known.get(stub["key"])
         if not read_at and stub["key"] in in_feed:
             st["in_feed"] += 1
@@ -149,6 +163,9 @@ def collect(collector, now, get, sleep):
             db.etp_touch(stub["key"], stub["list_status"], _stamp())
             st["kept"] += 1
             continue
+        if stop_at is not None and clock() > stop_at:
+            st["deferred"] += 1  # проход не уложился в PASS_BUDGET_MINUTES - в следующий
+            continue
         try:
             lot = collector.read_lot(get, stub["url"])
         except Exception as e:
@@ -164,6 +181,10 @@ def collect(collector, now, get, sleep):
         if not getattr(collector, "cars_only", False) and not etp_lots.is_vehicle(lot["title"], lot.get("description")):
             st["not_car"] += 1
             continue
+        if str(lot["applications_end"]) < cutoff:
+            db.etp_mark_gone(stub["key"], collector.host, lot["applications_end"], _stamp())
+            st["old"] += 1  # давно закончился: не сохраняем, и больше не читаем
+            continue
         if lot.get("region") not in etp_lots.REGIONS.values():
             lot["region"] = stub.get("region") or lot.get("region")
         db.etp_save(stub["key"], lot, collector.host, stub["list_status"], _stamp())
@@ -175,13 +196,16 @@ def run_pass(now=None, get=status_refresh.fetch, sleep=time.sleep, send=None):
     """Один проход по всем площадкам. -> {host: сводка}. get/sleep/send подменяются в проверках."""
     now = now or datetime.datetime.now(MSK)
     with _lock:
-        stats = {c.host: collect(c, now, get, sleep) for c in etp_lots.COLLECTORS}
+        stop_at = time.monotonic() + PASS_BUDGET_MINUTES * 60
+        stats = {c.host: collect(c, now, get, sleep, stop_at) for c in etp_lots.COLLECTORS}
         cutoff = (now - datetime.timedelta(days=KEEP_DAYS)).strftime(etp_lots.DATE_FORMAT)
-        pruned = db.etp_prune(cutoff)
+        pruned = db.etp_prune(cutoff, _stamp())
         _report(stats, now, send)
     print(f"[лоты с ЭТП] проход {now:%d.%m %H:%M}: " + "; ".join(
         f"{h}: в списке {s['listed']}, уже в витрине {s['in_feed']}, новых {s['new']}, перечитано {s['reread']}, "
         f"сбоев {s['fail'] + s['bad']}"
+        + (f", закончившихся: прочитано {s['old']}, пропущено {s['gone']}" if s["old"] or s["gone"] else "")
+        + (f", отложено {s['deferred']}" if s["deferred"] else "")
         + (f", список не прочитался ({s['list_error']})" if s["list_error"] else "") for h, s in stats.items())
         + (f"; удалено старых {pruned}" if pruned else ""), flush=True)
     return stats
@@ -203,7 +227,17 @@ def _report(stats, now, send=None):
                                   now, repeat_hours=ALERT_REPEAT_HOURS, send=send)
             continue
         fails.pop(h, None)
-        attempts = s["new"] + s["reread"] + s["fail"] + s["bad"] + s["not_car"]
+        if s["new"] + s["old"] >= NEW_LOTS_ALERT:
+            status_refresh._alert(state, f"etp_flood:{h}", f"HonestLot, сбор лотов с площадок: на {h} за проход "
+                                  f"{s['new']} новых и {s['old']} давно закончившихся лотов (в списке {s['listed']}) - "
+                                  f"похоже, фильтр списка площадки перестал работать (отдаёт завершённые торги или "
+                                  f"все регионы), проход затягивается. Разбор - etp_lots.py.",
+                                  now, repeat_hours=ALERT_REPEAT_HOURS, send=send)
+        if s["deferred"]:
+            status_refresh._alert(state, f"etp_budget:{h}", f"HonestLot, сбор лотов с площадок: проход не уложился в "
+                                  f"{PASS_BUDGET_MINUTES} мин, на {h} отложено {s['deferred']} лотов до следующего "
+                                  f"прохода.", now, repeat_hours=ALERT_REPEAT_HOURS, send=send)
+        attempts = s["new"] + s["reread"] + s["fail"] + s["bad"] + s["not_car"] + s["old"]
         if attempts >= 5 and s["fail"] * 3 >= attempts:
             status_refresh._alert(state, f"etp_read:{h}", f"HonestLot, сбор лотов с площадок: на {h} не открылись "
                                   f"{s['fail']} из {attempts} страниц лотов ({s['error']}). Площадка сбоит.",
