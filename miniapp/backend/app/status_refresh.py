@@ -59,7 +59,7 @@ import etp_lots
 import etp_status
 import parse_lot
 
-from . import db, lots, watchdog
+from . import browser_pages, db, lots, watchdog
 
 MSK = datetime.timezone(datetime.timedelta(hours=3))
 RUN_HOURS = (5, 11, 16, 21)     # проходы по Москве
@@ -129,6 +129,14 @@ _denials = {}
 
 class HostPaused(urllib.error.URLError):
     """К площадке не ходим: она недавно закрыла доступ серверу."""
+
+
+class NotFetched(Exception):
+    """Страницы площадки нет среди принесённых браузером ПК (browser_pages.PageCache): лот ждёт следующего прохода."""
+
+    def __init__(self, url):
+        super().__init__(url)
+        self.url = url
 
 
 def block_file():
@@ -271,18 +279,39 @@ def _alert(state, key, text, now, repeat_hours=ALERT_REPEAT_HOURS, send=None):
     return True
 
 
-def run_pass(now=None, full=None, get=fetch, sleep=time.sleep, send=None):
-    """Один проход. -> сводка (dict). get/sleep/send подменяются в проверках."""
+def _lot_host(lot):
+    """Площадка лота: у собранных с площадки - адрес лота, у лотов агрегатора - ссылка на ЭТП."""
+    if etp_lots.is_etp_lot_id(lot["lot_id"]):
+        return etp_status.host(lot.get("etp_url") or lot.get("url"))
+    url = etp_status.normalize_etp_url(lot.get("etp_url"))
+    return etp_status.host(url) if url else ""
+
+
+def run_pass(now=None, full=None, get=fetch, sleep=time.sleep, send=None, only_hosts=None, report=True):
+    """Один проход. -> сводка (dict). get/sleep/send подменяются в проверках.
+    only_hosts - только лоты этих площадок и без карточек агрегатора: проход по страницам, которые принёс браузер ПК
+    (browser_pages.run, get = PageCache). В обычных проходах площадки browser_pages сервер сам не читает."""
     now = now or datetime.datetime.now(MSK)
     full = (now.hour == FULL_HOUR) if full is None else full
     todo = candidates(now)
+    if only_hosts is not None:
+        full = False
+        todo = [lot for lot in todo if _lot_host(lot) in only_hosts]
     stats = {"lots": len(todo), "agg_ok": 0, "agg_fail": 0, "agg_error": "", "etp": {}, "unsupported": {},
-             "off_etp": 0, "closed": 0, "pending": 0}
+             "off_etp": 0, "closed": 0, "pending": 0, "browser": 0, "waiting": 0}
     for lot in todo:
         # Москва без пояса - как пишет ПК (main._status_is_fresh сравнивает с наивным временем)
         stamp = datetime.datetime.now(MSK).replace(tzinfo=None).isoformat(timespec="seconds")
         if etp_lots.is_etp_lot_id(lot["lot_id"]):
-            db.save_live(lot["lot_id"], _direct(lot, stats, stamp, get))
+            if only_hosts is None and browser_pages.is_browser_host(_lot_host(lot)):
+                stats["browser"] += 1  # страницу приносит браузер ПК (browser_pages)
+                continue
+            try:
+                live = _direct(lot, stats, stamp, get)
+            except NotFetched:
+                stats["waiting"] += 1
+                continue
+            db.save_live(lot["lot_id"], live)
             sleep(DELAY_SECONDS)
             continue
         etp_url = etp_status.normalize_etp_url(lot.get("etp_url"))  # устаревшие ссылки (старый поиск Профита)
@@ -310,6 +339,8 @@ def run_pass(now=None, full=None, get=fetch, sleep=time.sleep, send=None):
             stats["off_etp"] += 1
         elif etp_status.host(etp_url) in SERVER_BLOCKED_HOSTS:
             stats["blocked"] = stats.get("blocked", 0) + 1  # площадка не пускает сервер - статус агрегатора
+        elif only_hosts is None and browser_pages.is_browser_host(etp_status.host(etp_url)):
+            stats["browser"] += 1  # страницу площадки приносит браузер ПК (browser_pages) - тут только агрегатор
         elif not engine:
             h = etp_status.host(etp_url)
             stats["unsupported"][h] = stats["unsupported"].get(h, 0) + 1
@@ -317,7 +348,11 @@ def run_pass(now=None, full=None, get=fetch, sleep=time.sleep, send=None):
             h = etp_status.host(etp_url)
             st = stats["etp"].setdefault(h, {"ok": 0, "unknown": 0, "error": ""})
             try:
-                page = get(etp_url)
+                try:
+                    page = get(etp_url)
+                except NotFetched:
+                    stats["waiting"] += 1
+                    continue
                 res = etp_status.parse(etp_url, page, {"vin": lot.get("vin"), "plate": lot.get("plate")})
                 photos = etp_lots.page_photos(etp_url, page) if h in etp_lots.REPLACE_PHOTO_HOSTS else None
                 # фото площадки вместо фото агрегатора; ЦДТ без фото на странице - не трогаем: там могут быть
@@ -346,7 +381,8 @@ def run_pass(now=None, full=None, get=fetch, sleep=time.sleep, send=None):
             sleep(DELAY_SECONDS)
         db.save_live(lot["lot_id"], live)
     lots.invalidate()
-    _report(stats, now, send)
+    if report:
+        _report(stats, now, send)
     return stats
 
 
@@ -361,6 +397,8 @@ def _direct(lot, stats, stamp, get):
         return {}
     try:
         data = collector.read_lot(get, url, with_trade=False)
+    except NotFetched:
+        raise
     except urllib.error.HTTPError as e:
         data = {"parse_error": f"HTTP {e.code}"}
     except Exception as e:

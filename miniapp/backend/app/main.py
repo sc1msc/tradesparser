@@ -36,6 +36,9 @@ API мини-аппа honestlot (FastAPI) + раздача статики фро
   GET    /api/stats/sales        - (ключ импорта) за сколько машины уходят с торгов: к рынку и к начальной цене (sales.py)
   GET    /api/etp-lots           - (ключ импорта) лоты, которые сервер сам собрал с площадок
                                    (etp_collect.py) - ПК дописывает новые в лист lots
+  POST   /api/browser/pages, /api/browser/run, /api/browser/photos/missing, /api/browser/photos - (ключ импорта)
+                                   страницы и фото площадки, закрытой для сервера проверкой браузера (ТоргГрупп),
+                                   из браузера ПК и проход по ним (browser_pages.py, torggroup_browser.py)
   GET    /api/cars, POST /api/cars - (ключ импорта) справочник по VIN (cars.py) - ПК читает и пишет его
                                    вместо листа vin_cache
   GET    /api/work/estimates, POST /api/work/estimates - (ключ импорта) задания на рыночную оценку по ленте
@@ -87,8 +90,8 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import (agg_collect, auth, autoteka, backup, billing, cars, db, docphotos, estimate_work, etp_collect, feed_shadow,
-               imgproxy, lots,
+from . import (agg_collect, auth, autoteka, backup, billing, browser_pages, cars, db, docphotos, estimate_work,
+               etp_collect, feed_shadow, imgproxy, lots,
                notify, org_requests, sales, searches, site, source_lots, stats, status_refresh, tronk, watchdog)
 
 FRONTEND_DIR = os.environ.get("HONESTLOT_FRONTEND_DIR") or os.path.join(
@@ -348,6 +351,65 @@ def api_etp_lots(x_import_token: str = Header(default="")):
     """Лоты, собранные сервером с площадок (etp_collect.py) - ПК дописывает новые в лист lots в шаге 1."""
     _check_import_token(x_import_token)
     return {"lots": etp_collect.export()}
+
+
+class BrowserPages(BaseModel):
+    pages: list[dict]
+
+
+class BrowserHost(BaseModel):
+    host: str
+
+
+class BrowserPhotoQuery(BaseModel):
+    host: str
+    urls: list[str] = []
+    limit: int = 5000
+
+
+class BrowserPhotos(BaseModel):
+    photos: list[dict]
+
+
+@app.post("/api/browser/pages")
+def api_browser_pages(payload: BrowserPages, x_import_token: str = Header(default="")):
+    """Страницы площадки, закрытой для сервера проверкой браузера, - из браузера ПК (browser_pages.py)."""
+    _check_import_token(x_import_token)
+    try:
+        return {"saved": browser_pages.save_pages(payload.pages)}
+    except browser_pages.Rejected as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/browser/run")
+def api_browser_run(payload: BrowserHost, x_import_token: str = Header(default="")):
+    """Сбор лотов и статусы площадки по страницам из браузера ПК; ответ - каких страниц не хватило."""
+    _check_import_token(x_import_token)
+    try:
+        return browser_pages.run(payload.host)
+    except browser_pages.Rejected as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except browser_pages.Busy as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
+@app.post("/api/browser/photos/missing")
+def api_browser_photos_missing(payload: BrowserPhotoQuery, x_import_token: str = Header(default="")):
+    """Фото площадки без копии на сервере: сначала из urls (только что прочитанные страницы), потом лента."""
+    _check_import_token(x_import_token)
+    return {"urls": browser_pages.missing_photos(payload.host, payload.urls, payload.limit)}
+
+
+@app.post("/api/browser/photos")
+def api_browser_photos(payload: BrowserPhotos, x_import_token: str = Header(default="")):
+    """Фото площадки из браузера ПК - в кэш /img (imgproxy.py)."""
+    _check_import_token(x_import_token)
+    try:
+        saved = browser_pages.save_photos(payload.photos)
+    except (browser_pages.Rejected, imgproxy.Refused, ValueError) as e:
+        raise HTTPException(status_code=400, detail=str(e)[:200])
+    lots.invalidate()  # у лотов появились фото (lots._photo_sets берёт только скачанные копии)
+    return {"saved": saved}
 
 
 @app.get("/api/cars")
@@ -644,7 +706,8 @@ def notify_unsubscribe(t: str = ""):
 
 @app.get("/img")
 def img(u: str = ""):
-    """Фото МЭТС и других площадок из etp_lots.PROXY_PHOTO_HOSTS - через сервер (imgproxy.py)."""
+    """Фото МЭТС и других площадок из etp_lots.PROXY_PHOTO_HOSTS - через сервер (imgproxy.py); фото ТоргГрупп
+    (browser_pages) - только копии, которые принёс браузер ПК."""
     try:
         path = imgproxy.get(u)
     except imgproxy.Refused:

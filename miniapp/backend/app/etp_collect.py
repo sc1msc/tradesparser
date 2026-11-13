@@ -56,7 +56,7 @@ import time
 
 import etp_lots
 
-from . import db, docphotos, imgproxy, lots, status_refresh
+from . import browser_pages, db, docphotos, imgproxy, lots, status_refresh
 
 MSK = status_refresh.MSK
 # проходы по Москве; проверка статусов - в 5, 11, 16, 21. Утренний - в 4, а не в 6: с площадками Fogsoft проход идёт
@@ -168,6 +168,9 @@ def collect(collector, now, get, sleep, stop_at=None, clock=time.monotonic):
             continue
         try:
             lot = collector.read_lot(get, stub["url"])
+        except status_refresh.NotFetched:
+            st["waiting"] = st.get("waiting", 0) + 1  # страницу приносит браузер ПК (browser_pages) - ещё не принёс
+            continue
         except Exception as e:
             st["fail"] += 1
             st["error"] = f"{type(e).__name__}: {str(e)[:120]}"
@@ -197,7 +200,9 @@ def run_pass(now=None, get=status_refresh.fetch, sleep=time.sleep, send=None):
     now = now or datetime.datetime.now(MSK)
     with _lock:
         stop_at = time.monotonic() + PASS_BUDGET_MINUTES * 60
-        stats = {c.host: collect(c, now, get, sleep, stop_at) for c in etp_lots.COLLECTORS}
+        # площадки, которые читает браузер ПК (browser_pages: ТоргГрупп с 13.11.2026), сервер сам не трогает
+        stats = {c.host: collect(c, now, get, sleep, stop_at) for c in etp_lots.COLLECTORS
+                 if not browser_pages.is_browser_host(c.host)}
         cutoff = (now - datetime.timedelta(days=KEEP_DAYS)).strftime(etp_lots.DATE_FORMAT)
         pruned = db.etp_prune(cutoff, _stamp())
         _report(stats, now, send)
@@ -260,6 +265,8 @@ def photo_candidates(now):
                                "AND etp_url IS NOT NULL AND etp_url != ''"):
         host = etp_lots.etp_status.host(r["etp_url"])
         if host not in etp_lots.REPLACE_PHOTO_HOSTS and host not in etp_lots.DOC_PHOTO_HOSTS:
+            continue
+        if browser_pages.is_browser_host(host):  # фото со страниц приносит браузер ПК (статусы в browser_pages.run)
             continue
         # лоты, собранные с площадок, - свои фото у них уже есть; кроме ЦДТ без фото и Профита (документы, docphotos)
         if etp_lots.is_etp_lot_id(r["lot_id"]) and not (host in (CDT_HOST, "etp-profit.ru") + etp_lots.TORGGROUP_HOSTS

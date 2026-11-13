@@ -52,7 +52,7 @@ import datetime
 import html as html_lib
 import json
 import re
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import bidding_schedule
 import etp_status
@@ -2268,7 +2268,9 @@ def photo_kind(url):
     if (url or "").startswith(DOC_PHOTO_PREFIX):
         return "original"  # фото из документов торгов - без водяных знаков
     if not host and (url or "").startswith("/img?"):
-        return "platform"  # фото площадки через наш сервер (сейчас только МЭТС)
+        # фото площадки через наш сервер (МЭТС, ТоргГрупп) - по адресу на площадке
+        inner = parse_qs(urlsplit(url).query).get("u", [""])[0]
+        return photo_kind(inner) if inner.startswith("http") else "platform"
     if host == etp_status.AGGREGATOR_HOST:
         return "aggregator"
     kind = PHOTO_KIND.get(host) or PHOTO_KIND.get(host.replace("webapi.", ""))

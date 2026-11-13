@@ -63,7 +63,7 @@ import etp_lots
 import etp_status
 import lot_metrics
 
-from . import catalog, db
+from . import browser_pages, catalog, db
 
 MSK = datetime.timezone(datetime.timedelta(hours=3))
 DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -443,8 +443,10 @@ def _apply_live(lot, now=None):
 
 
 def _proxied(url):
-    """Фото с площадки, которая не пускает зарубежные адреса (МЭТС), - через наш сервер (GET /img)."""
-    if url and etp_status.host(url) in etp_lots.PROXY_PHOTO_HOSTS:
+    """Фото с площадки, которая не пускает зарубежные адреса (МЭТС), или закрытой проверкой браузера (ТоргГрупп,
+    browser_pages) - через наш сервер (GET /img)."""
+    if url and (etp_status.host(url) in etp_lots.PROXY_PHOTO_HOSTS
+                or browser_pages.is_browser_host(etp_status.host(url))):
         return "/img?u=" + urllib.parse.quote(url, safe="")
     return url
 
@@ -475,6 +477,14 @@ def _photo_sets(lot):
     org = lot.get("org_photos") if not (etp or own) else None
     for group in (etp, own, org):
         if not group:
+            continue
+        if browser_pages.is_browser_host(etp_lots.photo_host(group[0].get("full"))):
+            # площадка закрыта проверкой браузера и для пользователей (ТоргГрупп, 12.11.2026): открываются только
+            # копии, которые принёс браузер ПК; без копий набора нет - сработают запасные (агрегатор, та же машина)
+            from . import imgproxy
+            group = [p for p in group if p.get("full") and imgproxy.cached(p["full"])]
+            if group:
+                sets.append([_public_photo(p) for p in group])
             continue
         if etp_lots.photo_host(group[0].get("full")) in etp_lots.PROXY_PHOTO_HOSTS:
             sets.append([_public_photo(p) for p in group])
