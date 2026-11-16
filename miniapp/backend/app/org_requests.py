@@ -19,9 +19,14 @@ r"""
     REMIND_WORKDAYS рабочих дня - одно короткое напоминание в той же переписке (выключено с 12.11.2026, REMINDERS).
   - Ответ: ящик alina@honestlot.ru на почте домена (SpaceWeb, как info@), читается по IMAP (imap_pass) раз в
     PASS_MINUTES. Ответ находится по заголовкам переписки (In-Reply-To / References - их ставит кнопка «Ответить»
-    любой почты), иначе - по отправителю (тот, кому писали) и теме письма. Плюс-адрес alina+<код>@ в Reply-To -
-    только с HONESTLOT_ORG_PLUS=1: SpaceWeb такие адреса может не принимать, и ответы терялись бы. Автоответы и недоставка - отметкой, не ответом. Фото и PDF из
-    ответа - в хранилище docphotos (как документы ЦДТ); лоту без своих фото они идут в галерею (lots._photo_sets).
+    любой почты), иначе - по отправителю (тот, кому писали) и теме письма, иначе - по содержанию (_match_by_content,
+    с 16.11.2026: организатор Skoda Octavia ответил с другого адреса рассылкой 12 покупателям, со своей темой, и ответ
+    молча пропал): VIN машины из запроса или фамилия должника вместе с маркой/моделью из темы нашего письма, если
+    подходит ровно одно наше письмо без ответа. Не привязалось - сообщение администратору (_tell_unknown); привязать
+    вручную: reread <Message-ID> <номер запроса>. Плюс-адрес alina+<код>@ в Reply-To -
+    только с HONESTLOT_ORG_PLUS=1: SpaceWeb такие адреса может не принимать, и ответы терялись бы. Автоответы и недоставка - отметкой, не ответом. Фото из
+    ответа (картинки, PDF и они же в ZIP) - в хранилище docphotos (как документы ЦДТ); лоту без своих фото они идут в
+    галерею (lots._photo_sets). Текст документов Word (.docx) из вложений дописывается к ответу.
   - Модерация (HONESTLOT_ORG_MODERATE=1, по умолчанию; владелец 05.11: первую неделю): новый ответ - администратору
     в бот уведомлений со ссылкой «Опубликовать» (подписана, GET /api/org-requests/<id>/publish?sig=...). Без
     модерации - публикуется сразу. Публикация - сообщение в бот всем ожидающим.
@@ -39,6 +44,7 @@ r"""
   HONESTLOT_ORG_MODERATE   0 - публиковать ответы без проверки
 Вручную (на сервере): python -m app.org_requests list | send | imap | answer <id> <текст> [фото...] | publish <id>
                       | purge <id> [<id>...] [--yes]  - удалить запросы (тестовые) с ожидающими и письмами
+                      | reread <Message-ID> [<id>...] - разобрать письмо ящика снова (или привязать к запросам <id>)
 """
 import datetime
 import email
@@ -647,6 +653,131 @@ def _requests_of_letter(token=None, message_ids=(), sender=None, subject=None):
     return json.loads(row[0]) if row else []
 
 
+CONTENT_MATCH_DAYS = 30  # по содержанию ищем среди наших писем без ответа не старше стольких дней
+_CAR_STOP_WORDS = {"автомобиль", "легковой", "транспортное", "средство"}
+_LOOKALIKE = str.maketrans("АВЕКМНОРСТУХ", "ABEKMHOPCTYX")
+
+
+def _letter_clues(subject):
+    """Тема нашего письма («Осмотр имущества Пряхин А. Л. (Skoda Octavia)») -> [(фамилия, {слова машины})]."""
+    s = re.sub(r"^\s*Осмотр имущества\s+(должника\s+)?", "", str(subject or ""), flags=re.I)
+    out = []
+    for part in s.split(";"):
+        m = re.match(r"\s*(.*?)\s*\(([^)]*)\)\s*$", part)
+        if not m:
+            continue
+        first = (m.group(1).split() or [""])[0]
+        surname = first.lower() if re.fullmatch(r"[А-ЯЁ][а-яё-]{2,}", first) else ""
+        words = {w.lower() for w in re.findall(r"[A-Za-zА-Яа-яЁё0-9-]{3,}", m.group(2))} - _CAR_STOP_WORDS
+        out.append((surname, words))
+    return out
+
+
+def _match_by_content(subject, text, now=None):
+    """Запросы, на которые отвечает письмо без заголовков переписки и с другого адреса: VIN машины из запроса в теме
+    или тексте, или фамилия должника вместе со словом марки/модели из темы нашего письма. Ровно одно наше письмо без
+    ответа - его запросы, иначе [] (лучше спросить администратора, чем показать чужой ответ)."""
+    hay = f"{subject or ''}\n{text or ''}"
+    vin_hay = hay.upper().translate(_LOOKALIKE)
+    words = set(re.findall(r"[a-zа-яё0-9-]+", hay.lower()))
+    since = _iso((now or _now()) - datetime.timedelta(days=CONTENT_MATCH_DAYS))
+    c = conn()
+    found = []
+    for letter in c.execute("SELECT subject, request_ids FROM org_letters WHERE kind = 'request' AND sent_at >= ? "
+                            "ORDER BY sent_at DESC", (since,)).fetchall():
+        ids = [int(i) for i in json.loads(letter["request_ids"] or "[]")]
+        waiting = [r["id"] for r in c.execute(
+            f"SELECT id FROM org_requests WHERE status = 'sent' AND id IN ({','.join('?' for _ in ids) or 'NULL'})",
+            tuple(ids))]
+        if not waiting:
+            continue
+        vins = []
+        for rid in waiting:
+            r = c.execute("SELECT lot_id FROM org_requests WHERE id = ?", (rid,)).fetchone()
+            lot = lots.get(r["lot_id"]) if r else None
+            if lot and len(str(lot.get("vin") or "")) == 17:
+                vins.append(str(lot["vin"]).upper())
+        by_vin = any(v in vin_hay for v in vins)
+        by_name = any(surname and surname in words and car & words for surname, car in _letter_clues(letter["subject"]))
+        if by_vin or by_name:
+            found.append(waiting)
+    return found[0] if len(found) == 1 else []
+
+
+def _docx_text(data):
+    """Текст документа Word (.docx): абзацы word/document.xml."""
+    import io
+    import zipfile
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        xml = z.read("word/document.xml").decode("utf-8", errors="replace")
+    paras = []
+    for p in re.findall(r"<w:p[ >].*?</w:p>", xml, re.S):
+        line = "".join(re.findall(r"<w:t(?: [^>]*)?>([^<]*)</w:t>", p))
+        if line.strip():
+            paras.append(html_mod.unescape(line.strip()))
+    return "\n".join(paras)
+
+
+def _attachments(msg):
+    """Вложения ответа -> (фото [{full, thumb}], [(имя файла, текст)]). Фото - картинки, PDF и они же в ZIP; текст -
+    документы .docx (у Skoda Octavia 16.11.2026 - «Техническое описание.docx» и фото в «Автомобиль.zip»)."""
+    import io
+    import zipfile
+    photos, texts = [], []
+
+    def add_photos(data):
+        for jpg in docphotos.images_from_file(data or b""):
+            photos.append(docphotos.save(jpg))
+
+    for part in msg.iter_attachments():
+        ctype, name = part.get_content_type(), part.get_filename() or ""
+        data = part.get_payload(decode=True) or b""
+        try:
+            if ctype.startswith("image/") or ctype == "application/pdf":
+                add_photos(data)
+            elif name.lower().endswith(".docx") or "wordprocessingml" in ctype:
+                text = _docx_text(data)
+                if text:
+                    texts.append((name, text))
+            elif name.lower().endswith(".zip") or ctype in ("application/zip", "application/x-zip-compressed"):
+                with zipfile.ZipFile(io.BytesIO(data)) as z:
+                    for info in z.infolist()[:60]:
+                        low = info.filename.lower()
+                        if info.file_size > 25 * 1024 * 1024 or len(photos) >= MAX_ANSWER_PHOTOS:
+                            continue
+                        if low.endswith((".jpg", ".jpeg", ".png", ".webp", ".pdf")):
+                            add_photos(z.read(info))
+                        elif low.endswith(".docx"):
+                            text = _docx_text(z.read(info))
+                            if text:
+                                texts.append((info.filename.rsplit("/", 1)[-1], text))
+        except Exception as e:  # noqa: BLE001 - вложение не разобралось - ответ всё равно сохраним
+            print(f"[запросы организатору] вложение «{name}» не разобралось: {type(e).__name__}: {e}", flush=True)
+    return photos, texts
+
+
+def _tell_unknown(msg, text, send=None):
+    """Письмо в ящик ответов, которое не привязалось ни к одному запросу, - администратору: вдруг это ответ."""
+    chat = watchdog.admin_chat_id()
+    lines = []
+    for r in conn().execute("SELECT id, lot_id, to_email FROM org_requests WHERE status = 'sent' "
+                            "ORDER BY id DESC LIMIT 10").fetchall():
+        lot = lots.get(r["lot_id"])
+        lines.append(f"№{r['id']} - {car_line(lot, {}) if lot else r['lot_id']} ({r['to_email']})")
+    mid = (msg.get("Message-ID") or "").strip()
+    out = (f"В ящик ответов пришло письмо, которое не привязалось ни к одному запросу организатору.\n"
+           f"От: {msg.get('From')}\nТема: {msg.get('Subject')}\n\n{clean_answer(text)[:1500]}\n\n"
+           + ("Ждут ответа:\n" + "\n".join(lines) + "\n\n" if lines else "")
+           + f"Если это ответ - привязать на сервере: python -m app.org_requests reread '{mid}' <номер запроса>")
+    if not chat:
+        print(f"[запросы организатору] {out}", flush=True)
+        return
+    try:
+        (send or watchdog._send)(chat, out)
+    except telegram.TelegramError as e:
+        print(f"[запросы организатору] администратору не отправилось: {e}", flush=True)
+
+
 def save_answer(request_ids, text, photos, sender, now=None, send_admin=None):
     """Ответ организатора -> запросы письма (answered); модерация - ссылка администратору, иначе публикация."""
     now = now or _now()
@@ -759,15 +890,30 @@ def _is_bounce(msg):
     return sender.startswith(("mailer-daemon", "postmaster")) or (msg.get_content_type() == "multipart/report")
 
 
-def handle_message(raw, now=None, send_admin=None):
-    """Письмо из ящика ответов -> что с ним сделали (answered / auto / bounce / unknown)."""
+def _body_text(msg):
+    body = msg.get_body(preferencelist=("plain", "html"))
+    if body is None:
+        return ""
+    text = body.get_content()
+    return _html_to_text(text) if body.get_content_type() == "text/html" else text
+
+
+def handle_message(raw, now=None, send_admin=None, request_ids=None):
+    """Письмо из ящика ответов -> что с ним сделали (answered / auto / bounce / unknown). request_ids - привязать к
+    этим запросам без поиска (reread вручную)."""
     msg = email.message_from_bytes(raw, policy=email.policy.default)
     to = " ".join(str(msg.get(h) or "") for h in ("To", "Delivered-To", "X-Original-To", "Cc"))
     m = re.search(r"\+([0-9a-f]{10})@", to)
     refs = re.findall(r"<[^>]+>", f"{msg.get('In-Reply-To') or ''} {msg.get('References') or ''}")
     sender = parseaddr(msg.get("From") or "")[1].lower()
-    ids = _requests_of_letter(m.group(1) if m else None, refs, sender, msg.get("Subject"))
+    ids = list(request_ids or []) or _requests_of_letter(m.group(1) if m else None, refs, sender, msg.get("Subject"))
+    text = _body_text(msg)
+    service = _is_bounce(msg) or _is_auto(msg)
+    if not ids and not service:
+        ids = _match_by_content(msg.get("Subject"), text, now)
     if not ids:
+        if not service:
+            _tell_unknown(msg, text, send_admin)
         return "unknown"
     if _is_bounce(msg):
         for rid in ids:
@@ -775,22 +921,37 @@ def handle_message(raw, now=None, send_admin=None):
         return "bounce"
     if _is_auto(msg):
         return "auto"
-    body = msg.get_body(preferencelist=("plain", "html"))
-    text = ""
-    if body is not None:
-        text = body.get_content()
-        if body.get_content_type() == "text/html":
-            text = _html_to_text(text)
-    photos = []
-    for part in msg.iter_attachments():
-        if part.get_content_type().startswith("image/") or part.get_content_type() == "application/pdf":
-            try:
-                for jpg in docphotos.images_from_file(part.get_payload(decode=True) or b""):
-                    photos.append(docphotos.save(jpg))
-            except Exception as e:  # noqa: BLE001 - фото не разобралось - ответ всё равно сохраним
-                print(f"[запросы организатору] вложение не разобралось: {e}", flush=True)
+    photos, texts = _attachments(msg)
+    text = clean_answer(text)
+    seen = set()
+    for name, extra in texts:
+        if extra in seen:  # тот же документ и отдельно, и в ZIP (Skoda Octavia, 16.11.2026)
+            continue
+        seen.add(extra)
+        text += f"\n\nИз вложения «{name}»:\n{extra[:3000]}"
     save_answer(ids, text, photos, parseaddr(msg.get("From") or "")[1], now, send_admin)
     return "answered"
+
+
+def reread(message_id, request_ids=None, now=None):
+    """Письмо ящика ответов по Message-ID - разобрать снова (уже прочитанное: непривязанный ответ). request_ids -
+    привязать к этим запросам. -> что сделали, или None - письма нет."""
+    box = imaplib.IMAP4_SSL(os.environ["HONESTLOT_ORG_IMAP_HOST"], 993, timeout=60)
+    try:
+        box.login(os.environ["HONESTLOT_ORG_IMAP_USER"], os.environ["HONESTLOT_ORG_IMAP_PASSWORD"])
+        box.select("INBOX", readonly=True)
+        _, data = box.search(None, "HEADER", "Message-ID", message_id.strip())
+        nums = (data[0] or b"").split()
+        if not nums:
+            return None
+        _, parts = box.fetch(nums[-1], "(BODY.PEEK[])")
+        raw = next((p[1] for p in parts if isinstance(p, tuple)), b"")
+    finally:
+        try:
+            box.logout()
+        except Exception:  # noqa: BLE001
+            pass
+    return handle_message(raw, now, request_ids=request_ids)
 
 
 def imap_configured():
@@ -871,6 +1032,8 @@ if __name__ == "__main__":
                 photos += [docphotos.save(j) for j in docphotos.images_from_file(f.read())]
         save_answer([rid], text, photos, "вручную")
         print(conn().execute("SELECT status, published_at FROM org_requests WHERE id = ?", (rid,)).fetchone()[:])
+    elif cmd == "reread":  # reread <Message-ID> [<номер запроса>...]: разобрать письмо ящика снова / привязать вручную
+        print(reread(sys.argv[2], [int(x) for x in sys.argv[3:] if x.isdigit()] or None))
     elif cmd == "publish":
         print("сообщений ожидающим:", publish(int(sys.argv[2])))
     elif cmd == "purge":  # purge <id> [<id>...] [--yes]: без --yes только показывает, что удалится
