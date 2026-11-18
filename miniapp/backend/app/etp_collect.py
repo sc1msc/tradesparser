@@ -200,9 +200,10 @@ def run_pass(now=None, get=status_refresh.fetch, sleep=time.sleep, send=None):
     now = now or datetime.datetime.now(MSK)
     with _lock:
         stop_at = time.monotonic() + PASS_BUDGET_MINUTES * 60
-        # площадки, которые читает браузер ПК (browser_pages: ТоргГрупп с 13.11.2026), сервер сам не трогает
+        # площадки, которые читает браузер ПК (browser_pages: ТоргГрупп с 13.11.2026) или которые не пускают адрес
+        # сервера (status_refresh.SERVER_BLOCKED_HOSTS: utpl.ru с 18.11.2026), сервер сам не трогает
         stats = {c.host: collect(c, now, get, sleep, stop_at) for c in etp_lots.COLLECTORS
-                 if not browser_pages.is_browser_host(c.host)}
+                 if not browser_pages.is_browser_host(c.host) and c.host not in status_refresh.SERVER_BLOCKED_HOSTS}
         cutoff = (now - datetime.timedelta(days=KEEP_DAYS)).strftime(etp_lots.DATE_FORMAT)
         pruned = db.etp_prune(cutoff, _stamp())
         _report(stats, now, send)

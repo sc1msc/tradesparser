@@ -88,7 +88,10 @@ HOST_MIN_INTERVAL = {"nistp.ru": 15.0, "bankrotstvo.electro-torgi.ru": 10.0, "ba
 # Площадки, которые не пускают адрес сервера вообще, - их страницы не читаем: ELECTRO-TORGI 23.10.2026 отвечала 429
 # на первый же запрос после многих часов тишины (и с паузой 10 с между запросами) - это блок адреса ВМ, а не
 # частота. Статус этих лотов - по агрегатору; тревог о них нет. Проверить, пускает ли снова: один curl с ВМ.
-SERVER_BLOCKED_HOSTS = {"bankrotstvo.electro-torgi.ru"}
+# Сбор лотов (etp_collect.run_pass) их тоже не читает. utpl.ru (Fogsoft) к 13.11.2026 переехал на bankrupt.utpl.ru,
+# и новый адрес отвечает ВМ 403 (с других адресов - 200), старый - перенаправляет туда: 17 проходов сбора подряд
+# «не читается список» (18.11.2026). Машин Москвы и области там одна-две, они есть у агрегатора.
+SERVER_BLOCKED_HOSTS = {"bankrotstvo.electro-torgi.ru", "utpl.ru", "www.utpl.ru", "bankrupt.utpl.ru"}
 _last_request = {}
 _interval_lock = threading.Lock()
 
@@ -305,6 +308,9 @@ def run_pass(now=None, full=None, get=fetch, sleep=time.sleep, send=None, only_h
         if etp_lots.is_etp_lot_id(lot["lot_id"]):
             if only_hosts is None and browser_pages.is_browser_host(_lot_host(lot)):
                 stats["browser"] += 1  # страницу приносит браузер ПК (browser_pages)
+                continue
+            if _lot_host(lot) in SERVER_BLOCKED_HOSTS:
+                stats["blocked"] = stats.get("blocked", 0) + 1  # площадка не пускает сервер - статус не трогаем
                 continue
             try:
                 live = _direct(lot, stats, stamp, get)
