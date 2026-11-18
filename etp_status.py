@@ -58,6 +58,10 @@ OUTCOME_TEXT = {"done": "Торги завершены", "failed": "Торги �
 # раньше "прием заявок", "не состоял" раньше "заверш".
 PHRASES = (
     ("не состоял", "closed", "failed"), ("несостоявш", "closed", "failed"),
+    # Фабрикант (18.11.2026): «Заключение договора» - победитель есть, лот продан; «Работа комиссии» - заявки
+    # рассматривают; «Ожидается начало нового этапа» - публичное предложение между этапами снижения цены
+    ("заключение договора", "closed", "done"), ("работа комиссии", "pending", None),
+    ("начало нового этапа", "pending", None),
     ("процедура по лоту проведена", "closed", "done"),  # Lot-online (РАД): торги прошли (19.10.2026)
     ("отмен", "closed", "cancelled"), ("аннулир", "closed", "cancelled"),
     ("приостановл", "closed", "suspended"),
@@ -77,17 +81,29 @@ LABEL_HOSTS = {
     "torgibankrot.ru", "bankrupt.centerr.ru", "bankrotstvo.electro-torgi.ru", "uralbidin.ru",
     "nistp.ru", "rus-on.ru", "sistematorg.com", "promkonsalt.ru",
     "etp-profit.ru",  # новый сайт Профита (с осени 2026) - «Статус торгов ...», как у ELECTRO-TORGI
+    "bankrot.vertrades.ru",  # Вердиктъ (18.11.2026): «Статус торгов по лоту Прием заявок» у каждого лота
 }
+# Движок uTrade (Алтимета, 18.11.2026): страница торгов /trade/view/purchase/general.html?id=<N> лотов не содержит -
+# их отдаёт отдельный запрос (status_url), а там у каждого лота «Статус торгов: идёт приём заявок» (как label).
+UTRADE_HOSTS = {"atctrade.ru", "ausib.ru", "regtorg.com", "aukcioncenter.ru"}
+UTRADE_URL_RE = re.compile(r"/trade/view/purchase/general\.html\?id=(\d+)")
 # Те же движки на новых площадках - по виду ссылки.
 LABEL_URL_RE = re.compile(
     r"/TradeLot/View/|/public/(auctions|public-offers)/lots/view/|trade_view\.php|/(otpp|oaof|oapp)/\d+/lots/", re.I)
-# Статус - фраза рядом с VIN лота (своей подписи нет): РАД, Фабрикант.
-NEAR_VIN_HOSTS = {"www.fabrikant.ru", "fabrikant.ru"}
+# Фабрикант: статус каждого лота - в шапке его блока (<span class="kim-state-label">). До 18.11.2026 его искали
+# фразой рядом с VIN, но «Заключение договора» словарь не знал, и находилось «приема заявок» из сроков этапов
+# ниже: проданный лот (Opel Vectra, 7257606) считался открытым.
+FABRIKANT_HOSTS = {"www.fabrikant.ru", "fabrikant.ru"}
+FABRIKANT_LOT_RE = re.compile(r'<div class="panel panel-default panel-striped lot_head_\d+">')
+FABRIKANT_STATE_RE = re.compile(r'class="kim-state-label">\s*([^<]{1,80}?)\s*<')
+# Статус - фраза рядом с VIN лота (своей подписи нет). Сейчас таких площадок нет (РАД и Фабрикант - свои разборы).
+NEAR_VIN_HOSTS = set()
 
 LABEL_RE = re.compile(r"Статус(?:\s+торгов)?(?:\s+по\s+лоту)?(?:\s+лота)?\s*:?\s*(.{1,50})", re.I)
 # Где кончается значение статуса: дальше на странице идёт следующая подпись.
 NEXT_LABEL_RE = re.compile(r"\s(?:Дата|Начало|Окончание|Категория|Информация|Интервалы|Тип|Лот(?=\s)|Протокол|"
-                           r"Периоды|Предмет|Аукцион|Регион|Начальная|Текущая|Купить|Документы|Сведения)")
+                           r"Периоды|Предмет|Аукцион|Регион|Начальная|Текущая|Купить|Документы|Сведения|"
+                           r"Организатор|Количество|Страницы|Наименование)")  # uTrade, Вердиктъ (18.11.2026)
 CDT_RE = re.compile(r'"tradeStatusDescription"\s*:\s*"([^"]{1,80})"')
 METS_RE = re.compile(r'class="[^"]*lot-status-name[^"]*"[^>]*>\s*([^<]{1,80})<')
 # МЭТС: блок лота на странице торгов и начало общих сведений о торгах (о торгах, должник, организатор).
@@ -161,11 +177,35 @@ def engine(url):
         return "mets"
     if h == "sales.lot-online.ru":
         return "lotonline"
+    if h in FABRIKANT_HOSTS:
+        return "fabrikant"
     if h in NEAR_VIN_HOSTS:
         return "near_vin"
+    if h in UTRADE_HOSTS or UTRADE_URL_RE.search(url or ""):
+        return "label"  # на странице status_url
     if h in LABEL_HOSTS or LABEL_URL_RE.search(url or ""):
         return "label"
     return None
+
+
+def status_url(url):
+    """Адрес, где у площадки статус лота: обычно - сама страница лота; у движка uTrade - список лотов торгов
+    (страница торгов его подгружает скриптом)."""
+    m = UTRADE_URL_RE.search(url or "")
+    if m and (host(url) in UTRADE_HOSTS or "/trade/view/purchase/" in url):
+        return f"https://{host(url)}/etp/trade/inner-view-lots.html?perspective=inline&id={m.group(1)}&page=1"
+    return url
+
+
+def fabrikant_lot_blocks(html):
+    """Страница процедуры Фабриканта -> [(статус, текст блока лота)] по порядку лотов."""
+    starts = [m.start() for m in FABRIKANT_LOT_RE.finditer(html or "")]
+    out = []
+    for i, s in enumerate(starts):
+        block = html[s: starts[i + 1] if i + 1 < len(starts) else len(html)]
+        state = FABRIKANT_STATE_RE.search(block)
+        out.append((html_lib.unescape(state.group(1)).strip() if state else "", block))
+    return out
 
 
 def _norm(text):
@@ -247,6 +287,15 @@ def parse(url, html, hint=None):
     elif kind == "lotonline":
         found = [(m.start(), m.group(1), classify(m.group(1))) for m in LOTONLINE_RE.finditer(html)]
         text = page_text(html)
+    elif kind == "fabrikant":
+        blocks = fabrikant_lot_blocks(html)
+        keys = [k.strip().upper() for k in ((hint or {}).get("vin"), (hint or {}).get("plate")) if k and len(k.strip()) >= 6]
+        mine = [b for b in blocks if any(k in page_text(b[1]).upper() for k in keys)] if keys else []
+        pick = mine[0] if len(mine) == 1 else (blocks[0] if len(blocks) == 1 else None)
+        found = classify(pick[0]) if pick else None
+        if not found:
+            return UNKNOWN  # несколько лотов, а VIN ни в одном (или в нескольких) - лучше промолчать
+        return Result(found[0], " ".join(pick[0].split())[:60], found[1])
     else:
         text = page_text(html)
         if kind == "label":

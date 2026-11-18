@@ -52,11 +52,12 @@ import datetime
 import html as html_lib
 import json
 import re
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import bidding_schedule
 import etp_status
 import lot_metrics
+import nextjs_json
 
 ETP_ID_BASE = 9_000_000_000
 ETP_ID_PLATFORM_STEP = 100_000_000
@@ -69,7 +70,9 @@ PLATFORM_CODES = {"bankrot.torggroup.org": 1, "m-ets.ru": 2, "torgi.cdtrf.ru": 3
                   # с 02.11.2026 - витрина Альфалота (класс Alfalot)
                   "ecosystem.alfalot.ru": 14,
                   # с 03.11.2026 - новый сайт Профита (класс Profit) и АукционПРО (класс AuPro)
-                  "etp-profit.ru": 15, "au-pro.ru": 16}
+                  "etp-profit.ru": 15, "au-pro.ru": 16,
+                  # с 18.11.2026 - Фабрикант (класс Fabrikant): номер - процедура * 10 + лот
+                  "www.fabrikant.ru": 17}
 
 # Регионы сбора (как SEARCH_PARAMS агрегатора в config.py) - названия как у агрегатора.
 REGIONS = {77: "г. Москва", 50: "Московская область"}
@@ -2104,8 +2107,249 @@ class Profit:
         }
 
 
+# --- Фабрикант (www.fabrikant.ru) ---
+
+class Fabrikant:
+    """Фабрикант (с 18.11.2026; через агрегатор в ленте было 25 его лотов). Сайт отвечает и ВМ.
+    Поиск - страница Next.js /procedure/search/sales с фильтрами в адресе: раздел «Торги по банкротству»
+    (section_ids[]=6), регион имущества (delivery_place_region_ids[]: Москва, Московская область), статусы
+    «Прием заявок» (1) и «Ожидает приёма заявок» (5). 10 карточек на страницу, их данные - в self.__next_f.push
+    (как у агрегатора, nextjs_json): номер «№ <процедура>-<лот>», название, ссылка на процедуру, статус;
+    всего страниц - pagesCount. 18.11.2026 - 62 лота всего имущества на 7 страницах; машины - по названию.
+    Процедура - /v2/trades/procedure/view/<код>: общие сведения (ЕФРСБ, управляющий, организатор с почтой и
+    телефоном, должник) и блоки лотов (lot_head_<id>, data-lot-idc - код лота, статус - kim-state-label). Если
+    лотов несколько, данные лота - на /v2/trades/procedure/lot/view/<код>/<код лота>. У лота: «Предмет торгов»,
+    «Описание», характеристики (VIN, марка, модель, год, госномер, коробка...), место (регион, адрес), цена
+    (lot_price), сроки приёма заявок (proposal_date_start/stop), у публичного предложения - этапы снижения
+    цены. Фото на страницах нет (только в документах) - у таких лотов фото агрегатора.
+    Номера в адресе процедуры нет (код - случайная строка), а номер лота нужен из ссылки (lot_id_from_url:
+    лист lots_current_month без колонки lot_id). Ссылка лота - адрес процедуры с ?lot=<процедура>-<лот>
+    (лишний параметр Фабрикант не замечает), номер - процедура * 10 + лот; лот дальше 9-го не берём (номер не
+    уместится, а таких машин в процедурах не видели)."""
+
+    host = "www.fabrikant.ru"
+    hosts = {"www.fabrikant.ru", "fabrikant.ru"}
+    platform = "Электронная торговая площадка «Фабрикант»"
+    base = "https://www.fabrikant.ru"
+    region_ids = {77: "xVpBKhHQGM_wSt6xsRvDFg", 50: "v5Vyhe3DF-8Z4oX6kQWKhA"}  # delivery_place_region_ids
+    statuses = (1, 5)  # «Прием заявок», «Ожидает приёма заявок»
+    max_pages = 20     # 18.11.2026 - 7 страниц
+    url_re = re.compile(r"/v2/trades/procedure/view/([A-Za-z0-9_-]+)\?lot=(\d+)-(\d+)")
+    _card_re = re.compile(r'"data-id":(\d+),"children"')
+    _name_re = re.compile(r'"url":"https://(?:www\.)?fabrikant\.ru/v2/trades/procedure/view/([A-Za-z0-9_-]+)",'
+                          r'"name":"((?:[^"\\]|\\.)*)"')
+    _number_re = re.compile(r'"children":\["№ ",(\d+),"-(\d+)"\]')
+    _badge_re = re.compile(r'"data-slot":"badge"[^{}]*?"children":"([^"]+)"')
+    # характеристики объекта (VIN, марка, модель, год, госномер, коробка...) - отдельные form-group внутри раздела
+    _spec_re = re.compile(r'form-group-element-characteristics_object-[\w-]+">\s*<label>\s*<strong>(.*?)</strong>\s*</label>'
+                          r'(.*?)</div>', re.S)
+
+    def lot_id_from_url(self, url):
+        m = self.url_re.search(url or "")
+        if not m or not 0 < int(m.group(3)) <= 9:
+            return None
+        return lot_id_for(self.host, int(m.group(2)) * 10 + int(m.group(3)))
+
+    def lot_url(self, code, procedure, seq):
+        return f"{self.base}/v2/trades/procedure/view/{code}?lot={procedure}-{seq}"
+
+    def list_url(self, page, regions=REGIONS):
+        params = [("page_number", page), ("section_ids[]", 6)]
+        params += [("delivery_place_region_ids[]", self.region_ids[r]) for r in regions if r in self.region_ids]
+        params += [("statuses[]", s) for s in self.statuses]
+        return f"{self.base}/procedure/search/sales?" + urlencode(params)
+
+    def parse_list(self, html):
+        """Страница поиска -> ([stub], всего страниц)."""
+        data = nextjs_json.extract_combined_payload(html or "")
+        pages = re.search(r'"pagesCount":(\d+)', data)
+        starts = [m.start() for m in self._card_re.finditer(data)]
+        stubs = []
+        for i, s in enumerate(starts):
+            seg = data[s: starts[i + 1] if i + 1 < len(starts) else s + 12000]
+            name, number = self._name_re.search(seg), self._number_re.search(seg)
+            if not name or not number:
+                continue
+            try:
+                title = json.loads('"' + name.group(2) + '"')
+            except ValueError:
+                continue
+            title = nextjs_json.resolve_text_ref(data, title)  # длинное название - ссылкой «$94» на отдельный чанк
+            if not title:
+                continue
+            url = self.lot_url(name.group(1), number.group(1), number.group(2))
+            badges = self._badge_re.findall(seg)
+            stubs.append({"url": url, "key": listing_key(url), "lot_number": f"{number.group(1)}-{number.group(2)}",
+                          "trade_number": number.group(1), "title": " ".join(str(title).split()), "price_start": None,
+                          "applications_start": None, "applications_end": None,
+                          "list_status": badges[0] if badges else ""})
+        return stubs, int(pages.group(1)) if pages else 1
+
+    def list_lots(self, get, regions=REGIONS, sleep=None):
+        """-> [stub] машин Москвы и области (is_vehicle по названию)."""
+        out = {}
+        for page in range(1, self.max_pages + 1):
+            stubs, pages = self.parse_list(get(self.list_url(page, regions)))
+            for stub in stubs:
+                out.setdefault(stub["key"], stub)
+            if sleep:
+                sleep()
+            if not stubs or page >= pages:
+                break
+        return [s for s in out.values() if is_vehicle(s["title"])]
+
+    @staticmethod
+    def groups(html):
+        """Разделы страницы: [(имя раздела panel-group-element-<имя>, подпись, HTML значения)] по порядку."""
+        out = []
+        parts = re.split(r'<div class="panel-group panel-group-element-([A-Za-z0-9_]+)"', html or "")
+        for name, chunk in zip(parts[1::2], parts[2::2]):
+            chunk = chunk.split('<div class="panel panel-default panel-striped lot_head_')[0]
+            label = re.search(r'<div class="col-md-4">(.*?)</div>', chunk, re.S)
+            value = chunk.split('<div class="col-md-8">', 1)
+            out.append((name, text_of(label.group(1)) if label else "", value[1] if len(value) > 1 else chunk))
+        return out
+
+    @staticmethod
+    def pairs(fragment):
+        """«<strong>Подпись</strong> значение» внутри раздела (организатор, должник, характеристики, место)."""
+        out = {}
+        for m in re.finditer(r"<strong>(.*?)</strong>(.*?)(?=<strong>|</div>|$)", fragment or "", re.S):
+            key = text_of(m.group(1)).rstrip(":").strip()
+            if key and key not in out:
+                out[key] = text_of(m.group(2)).lstrip(": ").strip()
+        return out
+
+    @staticmethod
+    def stages(fragment):
+        """Этапы снижения цены публичного предложения -> [{begin, end, bid_end, price}]."""
+        text = text_of(fragment)
+        out = []
+        for m in re.finditer(r"Дата начала этапа приема заявок\s+(\d\d\.\d\d\.\d{4} \d\d:\d\d)\s+Дата завершения этапа "
+                             r"приема заявок\s+(\d\d\.\d\d\.\d{4} \d\d:\d\d)\s+Начальная цена\s+([\d \u00a0]+,\d\d)", text):
+            begin, end, price = ru_datetime(m.group(1)), ru_datetime(m.group(2)), money(m.group(3))
+            if end and price:
+                out.append({"begin": begin, "end": end, "bid_end": end, "price": price})
+        out.sort(key=lambda p: p["bid_end"])
+        return out
+
+    def read_lot(self, get, url, with_trade=True):
+        """Процедура (+ страница лота, если лотов несколько) -> поля строки листа, как TorgGroup.read_lot."""
+        m = self.url_re.search(url or "")
+        if not m:
+            return {"url": url, "lot_id": None, "title": None, "parse_error": "ссылка без номера лота (?lot=N-M)"}
+        code, procedure, seq = m.group(1), m.group(2), int(m.group(3))
+        html = get(f"{self.base}/v2/trades/procedure/view/{code}")
+        lot_codes = [c for c in re.findall(r'data-lot-idc="([A-Za-z0-9_-]+)"', html)]
+        lot_html = html
+        if len(lot_codes) > 1:
+            if seq > len(lot_codes):
+                return {"url": url, "lot_id": None, "title": None, "parse_error": f"в процедуре нет лота {seq}"}
+            lot_html = get(f"{self.base}/v2/trades/procedure/lot/view/{code}/{lot_codes[seq - 1]}")
+        blocks = etp_status.fabrikant_lot_blocks(lot_html)
+        raw_status = blocks[0][0] if blocks else ""
+        status, state = aggregator_status(raw_status)
+        lot_part = blocks[0][1] if blocks else lot_html
+        g = {name: (label, value) for name, label, value in reversed(self.groups(lot_part))}
+        val = lambda name: text_of(g[name][1]) if name in g else None  # noqa: E731
+        title = val("name")
+        if not title or not status:
+            return {"url": url, "lot_id": None, "title": title,
+                    "parse_error": f"на странице лота нет названия или статуса ({raw_status or 'пусто'})"}
+        description = val("description") or title
+        specs = {}
+        for sm in self._spec_re.finditer(lot_part):
+            key, value = text_of(sm.group(1)).rstrip(":").strip(), text_of(sm.group(2))
+            if key and value and key not in specs:
+                specs[key] = value
+        place = {}
+        stages_html = ""
+        for name, label, value in self.groups(lot_part):
+            if name == "lot_delivery_place":
+                place = self.pairs(value)
+            elif "Этап" in label or "proposal_stages" in value:
+                stages_html += value
+        periods = self.stages(stages_html or lot_part)
+        packed = bidding_schedule.pack_periods(periods)
+        price_start = money(re.sub(r"Цена без НДС\s*:?", "", val("lot_price") or "")) or (periods[0]["price"] if periods else None)
+        applications_end = ru_datetime(val("proposal_date_stop") or "")
+        region = (place.get("Субъект РФ\\Регион") or "").strip()
+        region = {"москва": REGIONS[77], "г. москва": REGIONS[77], "московская область": REGIONS[50]}.get(region.lower(), region)
+        spec_line = ", ".join(f"{k} {v}" for k, v in specs.items() if v and k != "VIN номер")
+        if spec_line and spec_line not in description:
+            description = f"{description}\nХарактеристики: {spec_line}"
+        kind = next((text_of(v) for n, lab, v in self.groups(html) if lab.startswith("Способ проведения процедуры")), "")
+        if "публичн" in kind.lower():
+            trade_kind = "Открытые торги посредством публичного предложения"
+        elif "конкурс" in kind.lower():
+            trade_kind = "Открытый конкурс"
+        else:
+            trade_kind = "Открытый аукцион с открытой формой представления предложений о цене"
+        data = {
+            "url": url,
+            "lot_id": self.lot_id_from_url(url),
+            "title": title,
+            "status": status,
+            "etp_state": state,
+            "etp_status": raw_status,
+            "vin": specs.get("VIN номер") or lot_metrics.find_vin(title) or lot_metrics.find_vin(description),
+            "vins_all": lot_metrics.lot_vins((title + " " + description).upper()),
+            "plate": specs.get("Гос. номер") or lot_metrics.find_plate(title) or lot_metrics.find_plate(description),
+            "mileage_km": _mileage(description) or _mileage(title),
+            "photo_url": None,
+            "photos": [],
+            "region": region or None,
+            "price_start": price_start,
+            "price_current": price_start,
+            "currency": "RUB",
+            "trade_kind": trade_kind,
+            "trade_section": "Банкротство",
+            "platform": self.platform,
+            "etp_url": url,
+            "applications_start": ru_datetime(val("proposal_date_start") or "") or (periods[0]["begin"] if periods else None),
+            "applications_end": bidding_schedule.final_deadline(applications_end, packed) or applications_end,
+            "bidding_periods": packed,
+            "periods": periods,
+            "bidding_start": None,
+            "description": description,
+            "efrsb_number": None,
+            "trade_number": procedure,
+            "lot_number": f"{procedure}-{seq}",
+            "applications_count": None,
+        }
+        if with_trade:
+            data.update(self.procedure_fields(html))
+        return data
+
+    def procedure_fields(self, html):
+        """Общие сведения процедуры: номер ЕФРСБ, организатор с почтой и телефоном, управляющий, должник."""
+        by_label = {}
+        named = {}
+        for name, label, value in self.groups(html):
+            by_label.setdefault(label, value)
+            named.setdefault(name, value)
+        lab = lambda prefix: next((text_of(v) for k, v in by_label.items() if k.startswith(prefix)), None)  # noqa: E731
+        org = self.pairs(named.get("procedure_organizer"))
+        debtor = self.pairs(named.get("procedure_debtor"))
+        manager = " ".join(x for x in (lab("Фамилия арбитражного"), lab("Имя арбитражного"), lab("Отчество арбитражного"))
+                           if x) or None
+        debtor_name = " ".join(x for x in (debtor.get("Фамилия"), debtor.get("Имя"), debtor.get("Отчество")) if x) \
+            or debtor.get("Полное наименование") or debtor.get("Наименование") or debtor.get("Сокращенное наименование")
+        efrsb = re.sub(r"\D", "", lab("№ сообщения в ЕФРСБ") or "")
+        return {
+            "efrsb_number": efrsb or None,
+            "organizer_name": org.get("Полное наименование") or org.get("Контактное лицо"),
+            "organizer_phone": phone_digits(org.get("Телефон")),
+            "organizer_email": (org.get("E-mail") or "").strip() or None,
+            "manager_name": manager,
+            "manager_sro": lab("СРО"),
+            "debtor_name": debtor_name or None,
+            "debtor_inn": (debtor.get("ИНН") or "").strip() or None,
+        }
+
+
 # Альфалот - до Fogsoft: читается за минуты, а восемь площадок Fogsoft - больше часа
-COLLECTORS = [TorgGroup(), Mets(), Cdt(), LotOnline(), Alfalot(), Profit(), AuPro(), *FOGSOFT]
+COLLECTORS = [TorgGroup(), Mets(), Cdt(), LotOnline(), Alfalot(), Profit(), AuPro(), Fabrikant(), *FOGSOFT]
 
 
 # --- фото со страницы лота на площадке ---

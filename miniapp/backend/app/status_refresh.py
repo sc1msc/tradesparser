@@ -46,6 +46,7 @@ watchdog.py):
 miniapp/run_local.py).
 """
 import datetime
+import http.cookiejar
 import json
 import os
 import ssl
@@ -92,6 +93,10 @@ HOST_MIN_INTERVAL = {"nistp.ru": 15.0, "bankrotstvo.electro-torgi.ru": 10.0, "ba
 # и новый адрес отвечает ВМ 403 (с других адресов - 200), старый - перенаправляет туда: 17 проходов сбора подряд
 # «не читается список» (18.11.2026). Машин Москвы и области там одна-две, они есть у агрегатора.
 SERVER_BLOCKED_HOSTS = {"bankrotstvo.electro-torgi.ru", "utpl.ru", "www.utpl.ru", "bankrupt.utpl.ru"}
+# Площадки, которые сначала ставят cookie и перенаправляют на ту же страницу (ausib.ru, 18.11.2026: 302 с
+# Set-Cookie __hash_), - запросы с сохранением cookie, как у браузера; без них - бесконечные перенаправления.
+COOKIE_HOSTS = {"ausib.ru"}
+_cookie_opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
 _last_request = {}
 _interval_lock = threading.Lock()
 
@@ -208,7 +213,8 @@ def fetch(url):
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept-Language": "ru-RU,ru;q=0.9"})
     try:
         try:
-            page = _read(urllib.request.urlopen(req, timeout=HOST_TIMEOUT.get(h, FETCH_TIMEOUT)))
+            page = _read((_cookie_opener.open if h in COOKIE_HOSTS else urllib.request.urlopen)(
+                req, timeout=HOST_TIMEOUT.get(h, FETCH_TIMEOUT)))
         except urllib.error.URLError as e:
             if isinstance(e, urllib.error.HTTPError):
                 raise
@@ -347,6 +353,15 @@ def run_pass(now=None, full=None, get=fetch, sleep=time.sleep, send=None, only_h
             stats["blocked"] = stats.get("blocked", 0) + 1  # площадка не пускает сервер - статус агрегатора
         elif only_hosts is None and browser_pages.is_browser_host(etp_status.host(etp_url)):
             stats["browser"] += 1  # страницу площадки приносит браузер ПК (browser_pages) - тут только агрегатор
+        elif not engine and etp_lots.collector_for(etp_url):
+            # разбора статуса по странице нет, но площадку мы собираем (Альфалот - API витрины): статус - тем же
+            # чтением лота, что у лотов, собранных с площадки (18.11.2026)
+            try:
+                live.update(_direct({**lot, "etp_url": etp_url}, stats, stamp, get))
+            except NotFetched:
+                stats["waiting"] += 1
+                continue
+            sleep(DELAY_SECONDS)
         elif not engine:
             h = etp_status.host(etp_url)
             stats["unsupported"][h] = stats["unsupported"].get(h, 0) + 1
@@ -355,7 +370,7 @@ def run_pass(now=None, full=None, get=fetch, sleep=time.sleep, send=None, only_h
             st = stats["etp"].setdefault(h, {"ok": 0, "unknown": 0, "error": ""})
             try:
                 try:
-                    page = get(etp_url)
+                    page = get(etp_status.status_url(etp_url))  # uTrade: статус - в списке лотов, не на странице
                 except NotFetched:
                     stats["waiting"] += 1
                     continue
