@@ -87,9 +87,11 @@ LABEL_HOSTS = {
 # их отдаёт отдельный запрос (status_url), а там у каждого лота «Статус торгов: идёт приём заявок» (как label).
 UTRADE_HOSTS = {"atctrade.ru", "ausib.ru", "regtorg.com", "aukcioncenter.ru"}
 UTRADE_URL_RE = re.compile(r"/trade/view/purchase/general\.html\?id=(\d+)")
-# Те же движки на новых площадках - по виду ссылки.
+# Те же движки на новых площадках - по виду ссылки. Движок ELECTRO-TORGI (/<вид торгов>/<N>/lots/<лот>): вид -
+# любые 4 латинские буквы (otpp, oaof, oapp; с 03.12.2026 и oacf - у банкрот.вэтп.рф, её лоты считались
+# «без разбора», а проданная Kia Sportage висела открытой).
 LABEL_URL_RE = re.compile(
-    r"/TradeLot/View/|/public/(auctions|public-offers)/lots/view/|trade_view\.php|/(otpp|oaof|oapp)/\d+/lots/", re.I)
+    r"/TradeLot/View/|/public/(auctions|public-offers)/lots/view/|trade_view\.php|/o[a-z]{3}/\d+/lots/", re.I)
 # Фабрикант: статус каждого лота - в шапке его блока (<span class="kim-state-label">). До 18.11.2026 его искали
 # фразой рядом с VIN, но «Заключение договора» словарь не знал, и находилось «приема заявок» из сроков этапов
 # ниже: проданный лот (Opel Vectra, 7257606) считался открытым.
@@ -130,7 +132,9 @@ def etp_link(lot):
     links = {(x.get("title") or "").strip().lower(): x.get("link") for x in lot.get("source_links") or []}
     for url in (links.get("лот на этп"), links.get("торги на этп"), lot.get("trade_link")):
         if url and url.startswith("http") and "fedresurs" not in url and AGGREGATOR_HOST not in url:
-            return normalize_etp_url(url)
+            url = normalize_etp_url(url)
+            if url:  # заведомо неверная ссылка (поиск банкрот.вэтп.рф) - следующая
+                return url
     return None
 
 
@@ -141,8 +145,17 @@ _PROFIT_SEARCH_RE = re.compile(r"https?://(?:www\.)?etp-profit\.ru/etp/trade/lis
 _RU_LAT = str.maketrans("ОАФТПЗКРСЕ", "oaftpzkrse")
 
 
+# банкрот.вэтп.рф: часть лотов агрегатор связывает не со страницей лота, а с поиском /lots?search=true&competition=<N>,
+# и N - не номер торгов площадки: competition=10897 открывает чужие завершённые торги (продажа дома), 43240 - пустой
+# поиск (03.12.2026, 9 машин). Такая ссылка хуже, чем никакой: без неё кнопка ведёт на объявление ЕФРСБ.
+_VETP_SEARCH_RE = re.compile(r"https?://xn--80ab2alglp\.xn--b1a0ai7b\.xn--p1ai/lots\?(?:[^#]*&)?competition=", re.I)
+
+
 def normalize_etp_url(url):
-    """Ссылка на ЭТП, которая устарела, -> рабочая (сейчас - старый поиск Профита). Остальные - как есть."""
+    """Ссылка на ЭТП, которая устарела, -> рабочая (сейчас - старый поиск Профита); заведомо неверная (поиск
+    банкрот.вэтп.рф) -> None. Остальные - как есть."""
+    if _VETP_SEARCH_RE.match(url or ""):
+        return None
     m = _PROFIT_SEARCH_RE.match(url or "")
     if not m:
         return url

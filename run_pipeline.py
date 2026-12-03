@@ -89,6 +89,29 @@ RUNS_FILE = os.path.join(LOG_DIR, "runs.jsonl")          # строка на п�
 SUMMARY_FILE = os.path.join(LOG_DIR, "last_summary.txt")  # когда последний раз слали сводку
 LOCK_STALE_HOURS = 8  # прогон дольше - считаем, что он завис, и лок не уважаем
 
+# Обрыв связи посреди шага (03.12.2026): 10.10, 07.11 и 02.12.2026 прогон падал целиком из-за одного
+# разорванного соединения с Google (ConnectionResetError 10054 / ConnectionAbortedError 10053 при подключении к
+# таблице), а 04.11 - из-за минутной квоты записи Sheets (429). Приложение после такого сутки без выгрузки. Шаг
+# с сетевой ошибкой повторяется один раз через пару минут: шаги повторяемы (сбор пропускает уже записанные
+# лоты, доливки пишут только в пустые ячейки, пересборки перезаписывают листы; платные запросы TRONK идут через
+# сервер, и уже оплаченные VIN он отдаёт из своего справочника). Вторая ошибка - шаг падает, как раньше.
+STEP_RETRY_PAUSE_SECONDS = 180
+
+
+def _network_error(e):
+    """Ошибка связи, которая лечится повтором: обрыв/таймаут соединения или временный ответ Google (429, 5xx)."""
+    if isinstance(e, (ConnectionError, TimeoutError, requests.exceptions.ConnectionError,
+                      requests.exceptions.Timeout)):
+        return True
+    try:
+        import gspread
+    except ImportError:
+        return False
+    if isinstance(e, gspread.exceptions.APIError):
+        code = getattr(getattr(e, "response", None), "status_code", None)
+        return code in (429, 500, 502, 503, 504)
+    return False
+
 
 def _expenses_start():
     """Учёт расходов (expenses.py): постоянные расходы месяца и снимок баланса
@@ -128,7 +151,16 @@ def run():
         print(f"Шаг {i}/{total}: {title} ({module.__name__}.py)")
         print("=" * 60)
         try:
-            module.run()
+            try:
+                module.run()
+            except Exception as e:
+                if not _network_error(e):
+                    raise
+                print(f"\nШаг {i}/{total} ({module.__name__}.py): ошибка связи ({type(e).__name__}: {e}). "
+                      f"Повтор шага через {STEP_RETRY_PAUSE_SECONDS // 60} мин.")
+                time.sleep(STEP_RETRY_PAUSE_SECONDS)
+                module.run()
+                print(f"Шаг {i}/{total}: повтор прошёл.")
         except Exception as e:
             print(f"\nШаг {i}/{total} ({module.__name__}.py) упал с ошибкой: {e}")
             print("Дальнейшие шаги не выполняются.")
