@@ -1115,6 +1115,23 @@ def _cli(argv):
         tid, end = grant(argv[1], int(argv[2]) if len(argv) > 2 else 1)
         print(f"Pro подарен: {argv[1]} (telegram_id {tid}) до {_date_ru(end)} включительно")
         return
+    if argv[:1] == ["free-all"] and len(argv) == 2:
+        # free-all ГГГГ-ММ-ДД - Pro всем, кто есть в базе, до этой даты 23:59 МСК, молча (решение владельца
+        # 06.12.2026: «всем до конца года, без уведомлений»). Как claim_free, но сразу всем и без тоста:
+        # запись free_grants с shown = 1. Подписка, которая кончается позже, не меняется (grant until).
+        end = datetime.datetime.combine(datetime.date.fromisoformat(argv[1]), datetime.time(23, 59, 59), tzinfo=MSK)
+        tids = [r["telegram_id"] for r in c.execute("SELECT telegram_id FROM users").fetchall()]
+        extended = 0
+        for tid in tids:
+            _, new_end = grant(tid, 0, until=end)
+            extended += new_end == end
+            with db._lock:
+                with c:
+                    c.execute("INSERT OR IGNORE INTO free_grants (telegram_id, until, created_at, shown) "
+                              "VALUES (?, ?, ?, 1)", (tid, _iso(end), _iso(now_msk())))
+        print(f"Pro до {_date_ru(end)}: пользователей {len(tids)}, продлено {extended}, "
+              f"у {len(tids) - extended} своя подписка дольше")
+        return
     rows = c.execute("SELECT s.*, u.username FROM subscriptions s LEFT JOIN users u USING (telegram_id) "
                      "ORDER BY s.period_end DESC").fetchall()
     print(f"{'telegram_id':<12} {'username':<18} {'тариф':<8} {'цена':>6} {'статус':<9} {'до':<11} автопрод.  e-mail")
