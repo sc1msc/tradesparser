@@ -99,10 +99,29 @@ STEP_RETRY_PAUSE_SECONDS = 180
 
 
 def _network_error(e):
-    """Ошибка связи, которая лечится повтором: обрыв/таймаут соединения или временный ответ Google (429, 5xx)."""
+    """Ошибка связи, которая лечится повтором: обрыв/таймаут соединения или временный ответ Google (429, 5xx).
+
+    Смотрит и цепочку причин (__cause__/__context__): 05.12 и 08.12.2026 обрыв при входе в Google пришёл как
+    google.auth.exceptions.TransportError, внутри которого requests ConnectionError, и повтор не сработал."""
+    seen = set()
+    while e is not None and id(e) not in seen and len(seen) < 10:
+        seen.add(id(e))
+        if _network_error_one(e):
+            return True
+        e = e.__cause__ or e.__context__
+    return False
+
+
+def _network_error_one(e):
     if isinstance(e, (ConnectionError, TimeoutError, requests.exceptions.ConnectionError,
                       requests.exceptions.Timeout)):
         return True
+    try:
+        import google.auth.exceptions
+        if isinstance(e, google.auth.exceptions.TransportError):
+            return True
+    except ImportError:
+        pass
     try:
         import gspread
     except ImportError:
