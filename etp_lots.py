@@ -1323,7 +1323,8 @@ class Fogsoft:
     cars_only = False
     statuses = ("7", "14", "5")   # приём заявок, интервал не активен, извещение опубликовано
     max_pages = 60                # 20 строк на страницу; 02.11.2026 - не больше 10
-    status_suffix = "vPurchaseLot_purchaseStatusID_Статус"
+    status_suffix = "vPurchaseLot_purchaseStatusID_Статус"  # без учёта регистра: в начале 12.2026 УЭТП стала
+                                                            # писать PurchaseStatusID, и список 14 проходов был пуст
     lot_re = re.compile(r"/public/(?:auctions|public-offers|contests)/lots/view/(\d+)")
 
     def __init__(self, host, platform, base, hosts=()):
@@ -1351,13 +1352,16 @@ class Fogsoft:
         """Строки выдачи -> [(путь к лоту, текст ссылки, ячейки, путь к торгам или None)]."""
         out = []
         for tr in re.findall(r'<tr[^>]*class="[^"]*\bgrid(?:Alt)?Row\b[^"]*"[^>]*>(.*?)</tr>', html or "", re.S):
-            link = re.search(r'href="(?:https?://[^/"]+)?(/public/(?:auctions|public-offers|contests)/lots/view/\d+/?)"[^>]*>(.*?)</a>',
-                             tr, re.S)
-            if not link:
+            # ссылок на лот в строке может быть две: с начала 12.2026 у УЭТП первая - номер лота («1»), вторая -
+            # название; берём самую длинную подпись (у остальных площадок ссылка одна - название)
+            links = re.findall(r'href="(?:https?://[^/"]+)?(/public/(?:auctions|public-offers|contests)/lots/view/\d+/?)"[^>]*>(.*?)</a>',
+                               tr, re.S)
+            if not links:
                 continue
+            path, title = max(((p, text_of(t)) for p, t in links), key=lambda x: len(x[1]))
             cells = [text_of(c) for c in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)]
-            trade = re.search(r"href='(/public/(?:auctions|public-offers|contests)/view/\d+/?)'", tr)
-            out.append((link.group(1), text_of(link.group(2)), cells, trade.group(1) if trade else None))
+            trade = re.search(r"""href=["'](/public/(?:auctions|public-offers|contests)/view/\d+/?)["']""", tr)
+            out.append((path, title, cells, trade.group(1) if trade else None))
         return out
 
     @staticmethod
@@ -1375,7 +1379,7 @@ class Fogsoft:
         url = self.base + "/public/purchases-all/"
         page_html = session.request(url)
         form = _form_fields(page_html)
-        status_field = next((k for k in form if k.endswith(self.status_suffix)), None)
+        status_field = next((k for k in form if k.lower().endswith(self.status_suffix.lower())), None)
         button = next((html_lib.unescape(n) for n in re.findall(r'name="([^"]*(?:btnSearch|SearchButton))"', page_html)), None)
         if not status_field or not button:
             raise ValueError(f"{self.host}: на странице поиска нет поля статуса или кнопки поиска")
@@ -2136,8 +2140,10 @@ class Fabrikant:
     max_pages = 20     # 18.11.2026 - 7 страниц
     url_re = re.compile(r"/v2/trades/procedure/view/([A-Za-z0-9_-]+)\?lot=(\d+)-(\d+)")
     _card_re = re.compile(r'"data-id":(\d+),"children"')
-    _name_re = re.compile(r'"url":"https://(?:www\.)?fabrikant\.ru/v2/trades/procedure/view/([A-Za-z0-9_-]+)",'
-                          r'"name":"((?:[^"\\]|\\.)*)"')
+    # ссылка карточки: до 12.2026 - на процедуру (/procedure/view/<код>), с начала 12.2026 - на лот
+    # (/procedure/lot/view/<код процедуры>/<код лота>; список 14 проходов был пуст). Код процедуры - первый.
+    _name_re = re.compile(r'"url":"https://(?:www\.)?fabrikant\.ru/v2/trades/procedure/(?:lot/)?view/([A-Za-z0-9_-]+)'
+                          r'(?:/[A-Za-z0-9_-]+)?","name":"((?:[^"\\]|\\.)*)"')
     _number_re = re.compile(r'"children":\["№ ",(\d+),"-(\d+)"\]')
     _badge_re = re.compile(r'"data-slot":"badge"[^{}]*?"children":"([^"]+)"')
     # характеристики объекта (VIN, марка, модель, год, госномер, коробка...) - отдельные form-group внутри раздела
