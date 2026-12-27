@@ -95,15 +95,17 @@ def load_patterns(path: Path) -> dict[str, re.Pattern]:
     return {name: re.compile(pattern) for name, pattern in patterns.items()}
 
 
-def match_plate(plate: str, patterns: dict[str, re.Pattern]) -> str | None:
-    """Возвращает имя первого совпавшего паттерна или None."""
+def match_plates(plate: str, patterns: dict[str, re.Pattern]) -> list[str]:
+    """Возвращает все совпавшие атрибуты номера в порядке шаблонов."""
     if not isinstance(plate, str) or not plate.strip():
-        return None
+        return []
     plate = plate.strip().upper().replace(" ", "").replace("Ё", "Е")
-    for name, regex in patterns.items():
-        if regex.match(plate):
-            return name
-    return None
+    return [name for name, regex in patterns.items() if regex.match(plate)]
+
+
+def match_plate(plate: str, patterns: dict[str, re.Pattern]) -> str | None:
+    """Первый атрибут для проверки попадания в подборку."""
+    return next(iter(match_plates(plate, patterns)), None)
 
 
 def main() -> None:
@@ -132,8 +134,8 @@ def main() -> None:
             f"Доступные столбцы: {list(df.columns)}"
         )
 
-    df["match_pattern"] = df[PLATE_COLUMN].apply(lambda p: match_plate(p, patterns))
-    result = df[df["match_pattern"].notna()].copy()
+    df["match_pattern"] = df[PLATE_COLUMN].apply(lambda p: "; ".join(match_plates(p, patterns)))
+    result = df[df["match_pattern"] != ""].copy()
     print(f"Найдено машин с красивыми/особыми номерами: {len(result)}")
 
     # --- локальная копия на всякий случай ---

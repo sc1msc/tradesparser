@@ -339,13 +339,29 @@ def run():
         builder = BUILDERS[item["key"]]
         cache = {}
         selected_rows = _write_gap(builder(header, car_rows, cache))
+        out_header = list(header)
+        if item["key"] == "beautiful_plates":
+            patterns = plates.load_patterns(plates.PATTERNS_FILE)
+            plate_idx = out_header.index("plate")
+            if "match_pattern" in out_header:
+                match_idx = out_header.index("match_pattern")
+            else:
+                match_idx = len(out_header)
+                out_header.append("match_pattern")
+            for row in selected_rows:
+                matches = "; ".join(plates.match_plates(row[plate_idx], patterns))
+                while len(row) <= match_idx:
+                    row.append("")
+                row[match_idx] = matches
 
         try:
             target = spreadsheet.worksheet(sheet_name)
         except gspread.WorksheetNotFound:
-            target = spreadsheet.add_worksheet(title=sheet_name, rows=1000, cols=len(header))
+            target = spreadsheet.add_worksheet(title=sheet_name, rows=1000, cols=len(out_header))
 
-        out_rows = [header] + selected_rows
+        if target.col_count < len(out_header):
+            target.add_cols(len(out_header) - target.col_count)
+        out_rows = [out_header] + selected_rows
         target.clear()
         target.update(range_name="A1", values=out_rows)
         _format_gap_column(target, gap_col_idx, len(selected_rows))
